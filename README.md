@@ -36,6 +36,10 @@ Video files are read through the browser's file picker and played from a tempora
 
 Tempo detection analyzes a silent copy of the selected video. Playback always uses the visible video's native audio and video stream. It estimates one tempo and phase, then stores the resulting beat and bar times with that video's local settings. If no pulse is found, enter the BPM manually. Pinch zoom is left to the browser's native page behavior.
 
+## Song identification and lyrics
+
+Open a video, then use the Lyrics panel to identify its song. The app derives a search query from the video filename, stripping choreography, audio, and video noise words, and searches LRCLIB from the browser. Edit the query or choose a different match if the filename is unclear. The chosen match and lyrics are saved in `localStorage` for that video. Timed lyrics highlight the current line as the video plays, clicking a line seeks to it, and section names come from LRC markers or are inferred from repeated lines when markers are absent, with time-gap splitting as a fallback. Plain lyrics are shown when timed lyrics are unavailable. The panel contacts `lrclib.net` only when you press Identify.
+
 ## iPad home screen
 
 The app ships a web app manifest, touch icon, and standalone display metadata under `/choreo-viewer/`. In Safari on iPad, open the deployed app and use Share → Add to Home Screen to launch it full screen without browser chrome. Video files remain on the device and are never uploaded. Regenerate the icons and favicon with `bun scripts/generate-icons.mjs`.
@@ -45,4 +49,4 @@ The app ships a web app manifest, touch icon, and standalone display metadata un
 - Next.js App Router with static export
 - React and strict TypeScript
 - Bun package management and built-in linter
-- No backend, API routes, analytics, or media uploads
+- No backend, API routes, analytics, or media uploads; song search and lyrics are fetched directly from LRCLIB in the browser

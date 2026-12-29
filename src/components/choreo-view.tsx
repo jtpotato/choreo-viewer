@@ -3,6 +3,7 @@ import { formatBpm, formatPreciseTime } from "./choreo-format";
 import { LibraryIcon, MirrorIcon, PulseIcon, SelfieIcon, UploadIcon } from "./choreo-icons";
 import { LibraryMenu } from "./library-menu";
 import { LoopEditor } from "./loop-editor";
+import { LyricsPanel } from "./lyrics-panel";
 import { TempoChanges } from "./tempo-changes";
 import { TransportControls } from "./transport-controls";
 import type { ChoreoController } from "./use-choreo-controller";
@@ -108,7 +109,7 @@ function PracticeColumn({ controller }: ChoreoViewProps) {
 }
 
 function ToolsColumn({ controller }: ChoreoViewProps) {
-  const { practice, derived, playback, analysis, tempo, videoUrl, saveManualBpm } = controller;
+  const { practice, derived, playback, analysis, tempo, videoUrl, saveManualBpm, lyrics } = controller;
   return <aside className="tools-column" aria-label="Practice tools">
     <div className="panel beat-panel">
       <div className="tempo-display">
@@ -152,6 +153,21 @@ function ToolsColumn({ controller }: ChoreoViewProps) {
         onDelete={tempo.deleteTempoChange}
       />
     </div>
+    <LyricsPanel
+      song={lyrics.song}
+      lyrics={lyrics.lyrics}
+      query={lyrics.query}
+      results={lyrics.results}
+      status={lyrics.status}
+      message={lyrics.message}
+      currentTime={playback.currentTime}
+      hasVideo={Boolean(videoUrl)}
+      onQueryChange={lyrics.setQuery}
+      onIdentify={() => void lyrics.identify()}
+      onSelect={lyrics.selectCandidate}
+      onClear={lyrics.clearSong}
+      onSeek={playback.seekTo}
+    />
   </aside>;
 }
 

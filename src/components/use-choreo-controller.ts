@@ -19,6 +19,7 @@ import {
   useTempoDerived,
   useTempoMapActions,
 } from "./use-choreo-config";
+import { useChoreoLyrics } from "./use-choreo-lyrics";
 import { usePlaybackTransport, useSelfie, useVideoPlayer } from "./use-choreo-playback";
 
 export function useChoreoController() {
@@ -65,10 +66,11 @@ export function useChoreoController() {
     config: practice.config, updateConfig: practice.updateConfig, setBars: practice.setBars,
     duration: playback.duration, seekTo: playback.seekTo,
   });
+  const lyrics = useChoreoLyrics({ identity, duration: playback.duration });
 
   return {
     videoUrl, identity, error, pickerRef, offline, menu, practice, derived, playback, selfie,
-    transport, analysis, library, persistence, openSavedVideo, importer, tempo, saveManualBpm, loop, sections,
+    transport, analysis, library, persistence, openSavedVideo, importer, tempo, saveManualBpm, loop, sections, lyrics,
   };
 }
 
