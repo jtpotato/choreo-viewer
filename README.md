@@ -25,6 +25,10 @@ Video files are read through the browser's file picker and played from a tempora
 
 Tempo detection analyzes a silent copy of the selected video. Playback always uses the visible video's native audio and video stream. It estimates one tempo and phase, then stores the resulting beat and bar times with that video's local settings. If no pulse is found, enter the BPM manually. Pinch zoom is left to the browser's native page behavior.
 
+## iPad home screen
+
+The app ships a web app manifest, touch icon, and standalone display metadata under `/choreo-viewer/`. In Safari on iPad, open the deployed app and use Share → Add to Home Screen to launch it full screen without browser chrome. Video files remain on the device and are never uploaded. Regenerate the icons and favicon with `bun scripts/generate-icons.mjs`.
+
 ## Stack
 
 - Next.js App Router with static export
