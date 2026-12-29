@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { formatTime } from "@/lib/format-time";
 import { formatBpm, formatPreciseTime } from "./choreo-format";
 import { LibraryIcon, MirrorIcon, PulseIcon, SelfieIcon, UploadIcon } from "./choreo-icons";
@@ -50,7 +51,7 @@ function PracticeColumn({ controller }: ChoreoViewProps) {
     <div className={`video-stage ${selfie.selfieEnabled ? "with-selfie" : ""}`}>
       <div
         className={`video-frame ${videoUrl ? "has-video" : ""} ${playback.videoAspect ? "has-aspect" : ""}`}
-        style={playback.videoAspect ? { aspectRatio: String(playback.videoAspect), maxWidth: `calc(var(--stage-max-h, 70svh) * ${playback.videoAspect})` } : undefined}
+        style={playback.videoAspect ? ({ "--video-aspect": String(playback.videoAspect) } as CSSProperties) : undefined}
       >
         {videoUrl ? (
           <video
@@ -73,6 +74,21 @@ function PracticeColumn({ controller }: ChoreoViewProps) {
       </div>}
     </div>
 
+    {videoUrl && <TransportControls
+      speed={transport.speed}
+      isPlaying={playback.isPlaying}
+      bpm={practice.config.bpm}
+      meter={practice.config.meter}
+      onSkip={loop.seekByCounts}
+      onToggle={transport.togglePlayback}
+      onSpeed={transport.setPlaybackSpeed}
+      onFullscreen={transport.toggleFullscreen}
+      onPip={transport.togglePip}
+      showPip={transport.pipSupported}
+    />}
+
+    {error && <p className="inline-error" role="alert">{error}</p>}
+
     {videoUrl && <LoopEditor
       config={practice.config}
       currentTime={playback.currentTime}
@@ -90,20 +106,6 @@ function PracticeColumn({ controller }: ChoreoViewProps) {
       onSaveSection={sections.saveSection}
       onLoadSection={sections.loadSection}
       onDeleteSection={sections.deleteSection}
-    />}
-
-    {error && <p className="inline-error" role="alert">{error}</p>}
-    {videoUrl && <TransportControls
-      speed={transport.speed}
-      isPlaying={playback.isPlaying}
-      bpm={practice.config.bpm}
-      meter={practice.config.meter}
-      onSkip={loop.seekByCounts}
-      onToggle={transport.togglePlayback}
-      onSpeed={transport.setPlaybackSpeed}
-      onFullscreen={transport.toggleFullscreen}
-      onPip={transport.togglePip}
-      showPip={transport.pipSupported}
     />}
   </section>;
 }
@@ -130,17 +132,19 @@ function ToolsColumn({ controller }: ChoreoViewProps) {
         <strong>{derived.currentBpm ? `${formatBpm(derived.currentBpm)} BPM` : "—"}</strong>
       </div>
       {analysis.analysisMessage && <p className="analysis-status" role="status">{analysis.analysisMessage}</p>}
-      {practice.config.bpm && <div className="offset-row">
-        <span>OFFSET</span>
-        <span className="offset-value">{formatPreciseTime(practice.config.beatOffset)}</span>
-        <button aria-label="Move beat offset earlier" onClick={() => tempo.changeBeatOffset(-derived.beatDuration / 4)}>−</button>
-        <button aria-label="Move beat offset later" onClick={() => tempo.changeBeatOffset(derived.beatDuration / 4)}>+</button>
-      </div>}
-      <div className="meter-row">
-        <span>METER</span>
-        <div className="segmented-control" role="group" aria-label="Time signature">
-          <button className={practice.config.meter === 4 ? "selected" : ""} aria-pressed={practice.config.meter === 4} onClick={() => tempo.changeMeter(4)}>4/4</button>
-          <button className={practice.config.meter === 3 ? "selected" : ""} aria-pressed={practice.config.meter === 3} onClick={() => tempo.changeMeter(3)}>3/4</button>
+      <div className="tempo-tuning-row">
+        {practice.config.bpm && <div className="offset-row">
+          <span>OFFSET</span>
+          <span className="offset-value">{formatPreciseTime(practice.config.beatOffset)}</span>
+          <button aria-label="Move beat offset earlier" onClick={() => tempo.changeBeatOffset(-derived.beatDuration / 4)}>−</button>
+          <button aria-label="Move beat offset later" onClick={() => tempo.changeBeatOffset(derived.beatDuration / 4)}>+</button>
+        </div>}
+        <div className="meter-row">
+          <span>METER</span>
+          <div className="segmented-control" role="group" aria-label="Time signature">
+            <button className={practice.config.meter === 4 ? "selected" : ""} aria-pressed={practice.config.meter === 4} onClick={() => tempo.changeMeter(4)}>4/4</button>
+            <button className={practice.config.meter === 3 ? "selected" : ""} aria-pressed={practice.config.meter === 3} onClick={() => tempo.changeMeter(3)}>3/4</button>
+          </div>
         </div>
       </div>
       <TempoChanges
