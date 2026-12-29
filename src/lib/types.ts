@@ -6,12 +6,18 @@ export interface SavedLoop {
   endBeat: number;
 }
 
+export interface TempoSegment {
+  startTime: number;
+  bpm: number;
+}
+
 export interface PracticeConfig {
   meter: Meter;
   bpm: number | null;
   beatOffset: number;
   beatTimes: number[];
   barTimes: number[];
+  tempoMap: TempoSegment[];
   mirrored: boolean;
   loopStart: number | null;
   loopEnd: number | null;
@@ -31,6 +37,7 @@ export const DEFAULT_CONFIG: PracticeConfig = {
   beatOffset: 0,
   beatTimes: [],
   barTimes: [],
+  tempoMap: [],
   mirrored: false,
   loopStart: null,
   loopEnd: null,

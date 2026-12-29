@@ -1,3 +1,4 @@
+import { normalizeTempoMap } from "./tempo-map";
 import { DEFAULT_CONFIG, type PracticeConfig, type SavedLoop } from "./types";
 
 export interface ConfigStorage {
@@ -26,6 +27,7 @@ export function loadConfig(key: string, legacyKey?: string, storage?: ConfigStor
       ...parsed,
       beatTimes: numericTimes(parsed.beatTimes),
       barTimes: numericTimes(parsed.barTimes),
+      tempoMap: normalizeTempoMap(parsed.tempoMap),
       savedLoops: savedLoops(parsed.savedLoops),
     };
   } catch {
@@ -34,7 +36,7 @@ export function loadConfig(key: string, legacyKey?: string, storage?: ConfigStor
 }
 
 function freshDefault(): PracticeConfig {
-  return { ...DEFAULT_CONFIG, beatTimes: [], barTimes: [], savedLoops: [] };
+  return { ...DEFAULT_CONFIG, beatTimes: [], barTimes: [], tempoMap: [], savedLoops: [] };
 }
 
 function savedLoops(value: unknown): SavedLoop[] {
@@ -88,6 +90,7 @@ function isPracticeConfig(value: unknown): value is PracticeConfig {
     && isFiniteNumber(config.beatOffset)
     && (config.beatTimes === undefined || Array.isArray(config.beatTimes))
     && (config.barTimes === undefined || Array.isArray(config.barTimes))
+    && (config.tempoMap === undefined || Array.isArray(config.tempoMap))
     && (config.mirrored === undefined || typeof config.mirrored === "boolean")
     && (config.loopStart === null || isFiniteNumber(config.loopStart))
     && (config.loopEnd === null || isFiniteNumber(config.loopEnd))

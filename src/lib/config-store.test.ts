@@ -41,11 +41,14 @@ describe("loadConfig", () => {
     const first = loadConfig("missing", undefined, storage);
     first.beatTimes.push(1);
     first.savedLoops.push({ id: "x", startBeat: 0, endBeat: 4 });
+    first.tempoMap.push({ startTime: 0, bpm: 120 });
     const second = loadConfig("missing", undefined, storage);
     expect(second.beatTimes).toEqual([]);
     expect(second.savedLoops).toEqual([]);
+    expect(second.tempoMap).toEqual([]);
     expect(DEFAULT_CONFIG.beatTimes).toEqual([]);
     expect(DEFAULT_CONFIG.savedLoops).toEqual([]);
+    expect(DEFAULT_CONFIG.tempoMap).toEqual([]);
   });
 
   test("returns defaults for corrupt JSON", () => {
@@ -75,6 +78,7 @@ describe("loadConfig", () => {
       beatOffset: 0.25,
       beatTimes: [0.5, 1, 1.5],
       barTimes: [0.5],
+      tempoMap: [{ startTime: 0, bpm: 120 }, { startTime: 4, bpm: 90 }],
       mirrored: true,
       loopStart: 1,
       loopEnd: 3,
@@ -139,8 +143,88 @@ describe("loadConfig", () => {
     const loaded = loadConfig("key", undefined, storage);
     expect(loaded.beatTimes).toEqual([]);
     expect(loaded.barTimes).toEqual([]);
+    expect(loaded.tempoMap).toEqual([]);
     expect(loaded.savedLoops).toEqual([]);
     expect(loaded.mirrored).toBe(false);
+  });
+
+  test("migrates old saved configs without a tempoMap to an empty map", () => {
+    const legacy = {
+      meter: 4,
+      bpm: 128,
+      beatOffset: 0.1,
+      beatTimes: [0.1, 0.5688],
+      barTimes: [0.1],
+      mirrored: false,
+      loopStart: null,
+      loopEnd: null,
+      savedLoops: [],
+    };
+    const loaded = loadConfig("key", undefined, stored(legacy));
+    expect(loaded.bpm).toBe(128);
+    expect(loaded.tempoMap).toEqual([]);
+    expect(loaded.beatTimes).toEqual([0.1, 0.5688]);
+  });
+
+  test("normalizes tempoMap entries on load", () => {
+    const storage = stored({
+      ...validConfig(),
+      tempoMap: [
+        { startTime: 8, bpm: 90 },
+        { startTime: 2, bpm: 10 },
+        { startTime: 2, bpm: 140 },
+        { startTime: 4, bpm: 999 },
+        { startTime: -1, bpm: 120 },
+        { startTime: 5, bpm: 0 },
+        { startTime: 6, bpm: "fast" },
+        { startTime: "7", bpm: 120 },
+        { startTime: 9, bpm: null },
+        null,
+        "nope",
+      ],
+    });
+    expect(loadConfig("key", undefined, storage).tempoMap).toEqual([
+      { startTime: 0, bpm: 140 },
+      { startTime: 4, bpm: 300 },
+      { startTime: 8, bpm: 90 },
+    ]);
+  });
+
+  test("forces the first tempoMap segment to start at zero", () => {
+    const storage = stored({
+      ...validConfig(),
+      tempoMap: [{ startTime: 3, bpm: 110 }, { startTime: 6, bpm: 150 }],
+    });
+    expect(loadConfig("key", undefined, storage).tempoMap).toEqual([
+      { startTime: 0, bpm: 110 },
+      { startTime: 6, bpm: 150 },
+    ]);
+  });
+
+  test("falls back to defaults when tempoMap is not an array", () => {
+    expect(loadConfig("key", undefined, stored({ ...validConfig(), tempoMap: "120" }))).toEqual(DEFAULT_CONFIG);
+    expect(loadConfig("key", undefined, stored({ ...validConfig(), tempoMap: { startTime: 0, bpm: 120 } }))).toEqual(DEFAULT_CONFIG);
+    expect(loadConfig("key", undefined, stored({ ...validConfig(), tempoMap: null }))).toEqual(DEFAULT_CONFIG);
+  });
+
+  test("drops invalid tempoMap entries without discarding the rest of the config", () => {
+    const storage = stored({
+      ...validConfig({ bpm: 120, beatOffset: 0.5 }),
+      tempoMap: [{ startTime: 0, bpm: 120 }, { startTime: 4, bpm: -20 }, { startTime: 6, bpm: 100 }],
+    });
+    const loaded = loadConfig("key", undefined, storage);
+    expect(loaded.bpm).toBe(120);
+    expect(loaded.beatOffset).toBe(0.5);
+    expect(loaded.tempoMap).toEqual([{ startTime: 0, bpm: 120 }, { startTime: 6, bpm: 100 }]);
+  });
+
+  test("returns fresh tempoMap arrays so callers cannot mutate shared defaults", () => {
+    const storage = new MemoryStorage();
+    const first = loadConfig("missing", undefined, storage);
+    first.tempoMap.push({ startTime: 0, bpm: 120 });
+    const second = loadConfig("missing", undefined, storage);
+    expect(second.tempoMap).toEqual([]);
+    expect(DEFAULT_CONFIG.tempoMap).toEqual([]);
   });
 
   test("survives throwing or unavailable storage", () => {
