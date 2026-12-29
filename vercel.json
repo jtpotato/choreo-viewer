@@ -9,6 +9,10 @@
       "destination": "/"
     },
     {
+      "source": "/choreo-viewer/",
+      "destination": "/"
+    },
+    {
       "source": "/choreo-viewer/:path*",
       "destination": "/:path*"
     }
