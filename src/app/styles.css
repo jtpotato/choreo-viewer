@@ -39,6 +39,14 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
 .library-row { display: flex; align-items: center; gap: 3px; }
 .library-entry { flex: 1; min-width: 0; overflow: hidden; padding: 9px; border-radius: 3px; text-align: left; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
 .library-remove { width: 28px; height: 28px; border-radius: 3px; color: #8d8f8d; font-size: 16px; }
+.library-badge { flex: none; padding: 2px 5px; border-radius: 3px; color: #a9cfa3; background: #1f2b1e; font: 8px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
+.library-badge.saving { color: #a1a3a0; background: #262828; }
+.library-notice { margin: 4px 0 0; padding: 9px 9px 4px; border-top: 1px solid #303233; color: #8f928f; font-size: 9px; line-height: 1.5; }
+.library-notice strong { color: #b6b9b4; font-weight: 600; }
+.library-storage { display: block; margin-top: 4px; color: #717472; font-family: var(--mono); }
+.offline-notice { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin: 0 0 12px; padding: 9px 11px; color: #cfd5c8; background: #1d231d; border: 1px solid #33402f; border-radius: 4px; font-size: 10px; line-height: 1.45; }
+.offline-notice button { flex: none; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 3px; color: #9da496; background: transparent; font-size: 15px; line-height: 1; cursor: pointer; }
+.offline-notice button:hover { background: #2b342a; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
 
 .workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 22px 0 34px; }
