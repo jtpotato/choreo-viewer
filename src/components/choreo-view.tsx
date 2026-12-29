@@ -1,16 +1,28 @@
 import type { CSSProperties } from "react";
 import { formatTime } from "@/lib/format-time";
+import type { PaneId, PaneState } from "@/lib/pane-store";
 import { formatBpm, formatPreciseTime } from "./choreo-format";
 import { LibraryIcon, MirrorIcon, PulseIcon, SelfieIcon, UploadIcon } from "./choreo-icons";
 import { LibraryMenu } from "./library-menu";
 import { LoopEditor } from "./loop-editor";
 import { LyricsPanel } from "./lyrics-panel";
+import { PaneBody, PaneHeader } from "./pane";
 import { TempoChanges } from "./tempo-changes";
 import { TransportControls } from "./transport-controls";
 import type { ChoreoController } from "./use-choreo-controller";
+import { usePaneState } from "./use-pane-state";
 import { WelcomeCard } from "./welcome-card";
 
 interface ChoreoViewProps {
+  controller: ChoreoController;
+}
+
+interface PaneControlProps {
+  panes: PaneState;
+  onTogglePane: (pane: PaneId) => void;
+}
+
+interface ColumnProps extends PaneControlProps {
   controller: ChoreoController;
 }
 
@@ -41,7 +53,7 @@ function TopBar({ controller }: ChoreoViewProps) {
   </header>;
 }
 
-function PracticeColumn({ controller }: ChoreoViewProps) {
+function PracticeColumn({ controller, panes, onTogglePane }: ColumnProps) {
   const { offline, selfie, videoUrl, identity, playback, practice, derived, library, importer, menu, loop, sections, error, transport } = controller;
   return <section className="practice-column" aria-label="Video practice player">
     {offline.offlineNotice && <div className="offline-notice" role="status">
@@ -97,6 +109,8 @@ function PracticeColumn({ controller }: ChoreoViewProps) {
       bars={practice.bars}
       barDuration={derived.barDuration}
       enabled
+      panes={panes}
+      onTogglePane={onTogglePane}
       onBars={loop.changeBarCount}
       onMarkStart={loop.markLoopStart}
       onMarkEnd={loop.markLoopEnd}
@@ -110,53 +124,64 @@ function PracticeColumn({ controller }: ChoreoViewProps) {
   </section>;
 }
 
-function ToolsColumn({ controller }: ChoreoViewProps) {
+function ToolsColumn({ controller, panes, onTogglePane }: ColumnProps) {
   const { practice, derived, playback, analysis, tempo, videoUrl, saveManualBpm, lyrics } = controller;
-  return <aside className="tools-column" aria-label="Practice tools">
-    <div className="panel beat-panel">
-      <div className="tempo-display">
-        <label className="tempo-input-wrap"><span>BPM</span><input aria-label="Tempo in beats per minute" type="number" inputMode="numeric" enterKeyHint="done" min="30" max="300" value={practice.bpmInput} placeholder="—" onChange={(event) => practice.setBpmInput(event.target.value)} onBlur={saveManualBpm} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label>
-        <button className={`analyze-button ${analysis.analyzing ? "is-listening" : ""}`} onClick={() => {
-          if (analysis.analyzing) {
-            analysis.cancelAnalysis();
-            analysis.setAnalysisMessage("");
-            return;
-          }
-          void analysis.startBeatAnalysis();
-        }} disabled={!videoUrl || playback.duration === 0}>
-          <PulseIcon /> {analysis.analyzing ? "Stop" : "Detect"}
-        </button>
-      </div>
-      <div className="tempo-now-row">
-        <span>NOW · {formatTime(playback.currentTime)}</span>
-        <strong>{derived.currentBpm ? `${formatBpm(derived.currentBpm)} BPM` : "—"}</strong>
-      </div>
-      {analysis.analysisMessage && <p className="analysis-status" role="status">{analysis.analysisMessage}</p>}
-      <div className="tempo-tuning-row">
-        {practice.config.bpm && <div className="offset-row">
-          <span>OFFSET</span>
-          <span className="offset-value">{formatPreciseTime(practice.config.beatOffset)}</span>
-          <button aria-label="Move beat offset earlier" onClick={() => tempo.changeBeatOffset(-derived.beatDuration / 4)}>−</button>
-          <button aria-label="Move beat offset later" onClick={() => tempo.changeBeatOffset(derived.beatDuration / 4)}>+</button>
-        </div>}
-        <div className="meter-row">
-          <span>METER</span>
-          <div className="segmented-control" role="group" aria-label="Time signature">
-            <button className={practice.config.meter === 4 ? "selected" : ""} aria-pressed={practice.config.meter === 4} onClick={() => tempo.changeMeter(4)}>4/4</button>
-            <button className={practice.config.meter === 3 ? "selected" : ""} aria-pressed={practice.config.meter === 3} onClick={() => tempo.changeMeter(3)}>3/4</button>
+  const tempoSummary = derived.currentBpm ? `${formatBpm(derived.currentBpm)} BPM` : "—";
+  return <aside className="tools-column" aria-label="Practice tools" data-tempo-expanded={panes.tempo} data-lyrics-expanded={panes.lyrics}>
+    <section className="panel beat-panel" aria-label="Tempo">
+      <PaneHeader
+        pane="tempo"
+        label="Tempo"
+        summary={tempoSummary}
+        expanded={panes.tempo}
+        controlsId="pane-tempo-body"
+        onToggle={() => onTogglePane("tempo")}
+      />
+      <PaneBody pane="tempo" id="pane-tempo-body" expanded={panes.tempo}>
+        <div className="tempo-display">
+          <label className="tempo-input-wrap"><span>BPM</span><input aria-label="Tempo in beats per minute" type="number" inputMode="numeric" enterKeyHint="done" min="30" max="300" value={practice.bpmInput} placeholder="—" onChange={(event) => practice.setBpmInput(event.target.value)} onBlur={saveManualBpm} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label>
+          <button className={`analyze-button ${analysis.analyzing ? "is-listening" : ""}`} onClick={() => {
+            if (analysis.analyzing) {
+              analysis.cancelAnalysis();
+              analysis.setAnalysisMessage("");
+              return;
+            }
+            void analysis.startBeatAnalysis();
+          }} disabled={!videoUrl || playback.duration === 0}>
+            <PulseIcon /> {analysis.analyzing ? "Stop" : "Detect"}
+          </button>
+        </div>
+        <div className="tempo-now-row">
+          <span>NOW · {formatTime(playback.currentTime)}</span>
+          <strong>{derived.currentBpm ? `${formatBpm(derived.currentBpm)} BPM` : "—"}</strong>
+        </div>
+        {analysis.analysisMessage && <p className="analysis-status" role="status">{analysis.analysisMessage}</p>}
+        <div className="tempo-tuning-row">
+          {practice.config.bpm && <div className="offset-row">
+            <span>OFFSET</span>
+            <span className="offset-value">{formatPreciseTime(practice.config.beatOffset)}</span>
+            <button aria-label="Move beat offset earlier" onClick={() => tempo.changeBeatOffset(-derived.beatDuration / 4)}>−</button>
+            <button aria-label="Move beat offset later" onClick={() => tempo.changeBeatOffset(derived.beatDuration / 4)}>+</button>
+          </div>}
+          <div className="meter-row">
+            <span>METER</span>
+            <div className="segmented-control" role="group" aria-label="Time signature">
+              <button className={practice.config.meter === 4 ? "selected" : ""} aria-pressed={practice.config.meter === 4} onClick={() => tempo.changeMeter(4)}>4/4</button>
+              <button className={practice.config.meter === 3 ? "selected" : ""} aria-pressed={practice.config.meter === 3} onClick={() => tempo.changeMeter(3)}>3/4</button>
+            </div>
           </div>
         </div>
-      </div>
-      <TempoChanges
-        segments={derived.tempoSegments}
-        currentTime={playback.currentTime}
-        currentBpm={derived.currentBpm}
-        disabled={!videoUrl || playback.duration === 0}
-        onAdd={tempo.addTempoChange}
-        onEdit={tempo.editTempoChange}
-        onDelete={tempo.deleteTempoChange}
-      />
-    </div>
+        <TempoChanges
+          segments={derived.tempoSegments}
+          currentTime={playback.currentTime}
+          currentBpm={derived.currentBpm}
+          disabled={!videoUrl || playback.duration === 0}
+          onAdd={tempo.addTempoChange}
+          onEdit={tempo.editTempoChange}
+          onDelete={tempo.deleteTempoChange}
+        />
+      </PaneBody>
+    </section>
     <LyricsPanel
       song={lyrics.song}
       lyrics={lyrics.lyrics}
@@ -167,6 +192,8 @@ function ToolsColumn({ controller }: ChoreoViewProps) {
       currentTime={playback.currentTime}
       offset={practice.config.beatOffset}
       hasVideo={Boolean(videoUrl)}
+      expanded={panes.lyrics}
+      onToggle={() => onTogglePane("lyrics")}
       onQueryChange={lyrics.setQuery}
       onIdentify={() => void lyrics.identify()}
       onSelect={lyrics.selectCandidate}
@@ -177,11 +204,13 @@ function ToolsColumn({ controller }: ChoreoViewProps) {
 }
 
 export function ChoreoView({ controller }: ChoreoViewProps) {
+  const hasSavedSections = controller.practice.config.savedLoops.length > 0;
+  const { panes, togglePane } = usePaneState(hasSavedSections);
   return <main className="app-shell">
     <TopBar controller={controller} />
     <div className="workspace" id="top">
-      <PracticeColumn controller={controller} />
-      <ToolsColumn controller={controller} />
+      <PracticeColumn controller={controller} panes={panes} onTogglePane={togglePane} />
+      <ToolsColumn controller={controller} panes={panes} onTogglePane={togglePane} />
     </div>
   </main>;
 }

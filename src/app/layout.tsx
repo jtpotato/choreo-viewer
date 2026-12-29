@@ -1,7 +1,9 @@
 import type { Metadata, Viewport } from "next";
+import { PANE_IDS, PANE_STATE_KEY } from "@/lib/pane-store";
 import "./styles.css";
 
 const BASE_PATH = "/choreo-viewer";
+const PANE_BOOT_SCRIPT = `try{var p=JSON.parse(localStorage.getItem(${JSON.stringify(PANE_STATE_KEY)})||"{}");${JSON.stringify(PANE_IDS)}.forEach(function(k){if(typeof p[k]==="boolean")document.documentElement.setAttribute("data-pane-"+k,p[k]?"expanded":"collapsed")})}catch(e){}`;
 
 export const metadata: Metadata = {
   title: "Choreo Viewer",
@@ -44,7 +46,10 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body>
+        <script dangerouslySetInnerHTML={{ __html: PANE_BOOT_SCRIPT }} />
+        {children}
+      </body>
     </html>
   );
 }

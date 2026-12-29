@@ -3,6 +3,7 @@ import { formatTime } from "@/lib/format-time";
 import { findActiveLyric, offsetLyricTime } from "@/lib/lyrics";
 import type { ActiveLyric, LyricSection, ParsedLyrics, SongCandidate } from "@/lib/lyrics-types";
 import { LyricsIcon } from "./choreo-icons";
+import { PaneBody, PaneHeader } from "./pane";
 import type { LyricsStatus } from "./use-choreo-lyrics";
 
 interface LyricsPanelProps {
@@ -15,6 +16,8 @@ interface LyricsPanelProps {
   currentTime: number;
   offset: number;
   hasVideo: boolean;
+  expanded: boolean;
+  onToggle: () => void;
   onQueryChange: (value: string) => void;
   onIdentify: () => void;
   onSelect: (candidate: SongCandidate) => void;
@@ -211,12 +214,13 @@ function sectionLabel(lyrics: ParsedLyrics | null, active: ActiveLyric | null, c
 }
 
 export function LyricsPanel(props: LyricsPanelProps) {
-  const { song, lyrics, query, results, status, message, currentTime, offset, hasVideo, onQueryChange, onIdentify, onSelect, onClear, onSeek } = props;
+  const { song, lyrics, query, results, status, message, currentTime, offset, hasVideo, expanded, onToggle, onQueryChange, onIdentify, onSelect, onClear, onSeek } = props;
   const active = useMemo(() => activeLyricFor(lyrics, currentTime, offset), [currentTime, lyrics, offset]);
   const listRef = useRef<HTMLDivElement>(null);
   const activeRef = useRef<HTMLButtonElement>(null);
   const activeKey = active ? `${active.sectionIndex}:${active.lineIndex}` : "";
   const currentSection = sectionLabel(lyrics, active, currentTime - offset);
+  const summary = currentSection ? currentSection.toUpperCase() : song?.trackName;
 
   useEffect(() => {
     const container = listRef.current;
@@ -231,21 +235,27 @@ export function LyricsPanel(props: LyricsPanelProps) {
   }, [song?.id]);
 
   return <section className="panel lyrics-panel" aria-label="Song lyrics">
-    <div className="lyrics-heading">
-      <div className="panel-icon"><LyricsIcon /></div>
-      <h2>Lyrics</h2>
-      {currentSection && <span className="lyrics-now">{currentSection}</span>}
-    </div>
-    <IdentifyForm
-      query={query}
-      searching={status === "searching"}
-      disabled={!hasVideo}
-      onQueryChange={onQueryChange}
-      onIdentify={onIdentify}
+    <PaneHeader
+      pane="lyrics"
+      label="Lyrics"
+      icon={<div className="panel-icon"><LyricsIcon /></div>}
+      summary={summary}
+      expanded={expanded}
+      controlsId="pane-lyrics-body"
+      onToggle={onToggle}
     />
-    <LyricsStatusLine status={status} message={message} />
-    {song && <MatchedSong song={song} results={results} onSelect={onSelect} onClear={onClear} />}
-    {song && lyrics && <LyricsBody lyrics={lyrics} active={active} offset={offset} listRef={listRef} activeRef={activeRef} onSeek={onSeek} />}
-    <LyricsHint song={song} lyrics={lyrics} status={status} hasVideo={hasVideo} />
+    <PaneBody pane="lyrics" id="pane-lyrics-body" expanded={expanded}>
+      <IdentifyForm
+        query={query}
+        searching={status === "searching"}
+        disabled={!hasVideo}
+        onQueryChange={onQueryChange}
+        onIdentify={onIdentify}
+      />
+      <LyricsStatusLine status={status} message={message} />
+      {song && <MatchedSong song={song} results={results} onSelect={onSelect} onClear={onClear} />}
+      {song && lyrics && <LyricsBody lyrics={lyrics} active={active} offset={offset} listRef={listRef} activeRef={activeRef} onSeek={onSeek} />}
+      <LyricsHint song={song} lyrics={lyrics} status={status} hasVideo={hasVideo} />
+    </PaneBody>
   </section>;
 }
