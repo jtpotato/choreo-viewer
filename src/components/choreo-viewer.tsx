@@ -102,6 +102,8 @@ export function ChoreoViewer() {
     if (videoUrl) URL.revokeObjectURL(videoUrl);
   }, [videoUrl]);
 
+  useEffect(() => () => detectorRef.current?.destroy(), []);
+
   const updateConfig = useCallback((updates: Partial<PracticeConfig>) => {
     setConfig((previous) => ({ ...previous, ...updates }));
   }, []);

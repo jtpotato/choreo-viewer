@@ -10,7 +10,7 @@ interface Window {
   length: number;
 }
 
-function makeWindow(bpm: number, jitter = 0, seed = 12345): Window {
+function makeWindow(bpm: number, jitter = 0, windowSeconds = WINDOW_SECONDS, seed = 12345): Window {
   let state = seed >>> 0;
   const random = () => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
@@ -21,7 +21,7 @@ function makeWindow(bpm: number, jitter = 0, seed = 12345): Window {
   const period = 60 / bpm;
   let time = 0.25;
   let length = 0;
-  while (time < 0.25 + WINDOW_SECONDS && length < WINDOW_CAPACITY) {
+  while (time < 0.25 + windowSeconds && length < WINDOW_CAPACITY) {
     times[length] = time;
     const onBeat = Math.floor(time / period) !== Math.floor((time - BASE_INTERVAL) / period);
     novelties[length] = onBeat ? 0.5 + random() * 0.3 : 0.08 + random() * 0.1;
@@ -48,12 +48,12 @@ function measure(name: string, iterations: number, run: () => number): number {
 }
 
 console.log("accuracy:");
-for (const [bpm, jitter] of [[70, 0], [100, 0], [120, 0], [150, 0], [175, 0], [100, 0.2], [120, 0.2], [150, 0.25]] as const) {
-  const window = makeWindow(bpm, jitter);
+for (const [bpm, jitter, seconds] of [[70, 0, 9], [100, 0, 9], [120, 0, 9], [150, 0, 9], [175, 0, 9], [100, 0.2, 9], [120, 0.2, 9], [150, 0.25, 9], [70, 0, 6], [100, 0, 6], [120, 0, 6], [150, 0, 6], [120, 0.2, 6], [150, 0.25, 6]] as const) {
+  const window = makeWindow(bpm, jitter, seconds);
   const estimate = estimateTempo(window.times, window.novelties, window.length);
   const result = estimate ? estimate.bpm : null;
   const ok = result !== null && Math.abs(result - bpm) <= 3;
-  console.log(`  ${String(bpm).padStart(3)} bpm jitter=${jitter.toFixed(2)} → ${String(result).padStart(4)} bpm  ${ok ? "ok" : "MISMATCH"}  (${window.length} frames)`);
+  console.log(`  ${String(bpm).padStart(3)} bpm jitter=${jitter.toFixed(2)} window=${seconds}s → ${String(result).padStart(4)} bpm  ${ok ? "ok" : "MISMATCH"}  (${window.length} frames)`);
   if (!ok) process.exitCode = 1;
 }
 
