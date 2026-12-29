@@ -5,12 +5,7 @@ export interface BeatDetectorCallbacks {
   onComplete: (foundTempo: boolean) => void;
 }
 
-interface AudioFrame {
-  time: number;
-  novelty: number;
-}
-
-interface TempoWindow {
+export interface TempoWindow {
   bpm: number;
   beatTimes: number[];
 }
@@ -19,8 +14,23 @@ const SAMPLE_INTERVAL_MS = 50;
 const ANALYSIS_WINDOW_SECONDS = 9;
 const MAX_FRAMES = 600;
 const NO_AUDIO_TIMEOUT_SECONDS = 30;
+const ESTIMATE_INTERVAL_SECONDS = 2;
+const PROGRESS_INTERVAL_MS = 1000;
+const MIN_BPM = 60;
+const MAX_BPM = 180;
+const MIN_WINDOW_FRAMES = 120;
+const MIN_AVERAGE_NOVELTY = 0.03;
+const MIN_CORRELATION = 0.12;
+const MIN_BEATS = 5;
 
-/** Analyzes a silent copy of the selected video; the visible player's audio graph is untouched. */
+const correlations = new Float64Array(MAX_FRAMES + 1);
+const centered = new Float64Array(MAX_FRAMES);
+
+/**
+ * Analyzes a silent copy of the selected video; the visible player's audio graph is untouched.
+ * Frames live in fixed typed-array ring buffers so the sampling loop allocates nothing per
+ * sample and tempo estimation reuses one scratch buffer.
+ */
 export class BeatDetector {
   private context: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
@@ -29,7 +39,13 @@ export class BeatDetector {
   private silentGain: GainNode | null = null;
   private frequencies: Uint8Array<ArrayBuffer> | null = null;
   private previousSpectrum: Uint8Array<ArrayBuffer> | null = null;
-  private frames: AudioFrame[] = [];
+  private upperBin = 0;
+  private frameTimes = new Float64Array(MAX_FRAMES);
+  private frameNovelties = new Float32Array(MAX_FRAMES);
+  private windowTimes = new Float64Array(MAX_FRAMES);
+  private windowNovelties = new Float32Array(MAX_FRAMES);
+  private frameHead = 0;
+  private frameCount = 0;
   private rafId = 0;
   private lastSampleAt = 0;
   private lastEstimateAt = 0;
@@ -39,8 +55,11 @@ export class BeatDetector {
   private firstSignalAt: number | null = null;
   private listenedSeconds = 0;
   private foundTempo = false;
+  private readonly sampleBound: () => void;
 
-  constructor(private readonly callbacks: BeatDetectorCallbacks) {}
+  constructor(private readonly callbacks: BeatDetectorCallbacks) {
+    this.sampleBound = this.sample.bind(this);
+  }
 
   async start(sourceVideo: HTMLVideoElement): Promise<void> {
     if (typeof window === "undefined" || !("AudioContext" in window)) {
@@ -55,8 +74,10 @@ export class BeatDetector {
       this.analyser = this.context.createAnalyser();
       this.analyser.fftSize = 2048;
       this.analyser.smoothingTimeConstant = 0.15;
-      this.frequencies = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
-      this.previousSpectrum = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
+      const binCount = this.analyser.frequencyBinCount;
+      this.frequencies = new Uint8Array(new ArrayBuffer(binCount));
+      this.previousSpectrum = new Uint8Array(new ArrayBuffer(binCount));
+      this.upperBin = Math.min(180, Math.floor(binCount * 0.42));
       this.silentGain = this.context.createGain();
       this.silentGain.gain.value = 0;
       this.analyser.connect(this.silentGain);
@@ -98,9 +119,9 @@ export class BeatDetector {
       this.firstSignalAt = null;
       this.listenedSeconds = 0;
       this.foundTempo = false;
-      this.frames = [];
+      this.frameHead = 0;
+      this.frameCount = 0;
       this.previousSpectrum.fill(0);
-      this.sample = this.sample.bind(this);
       this.sample();
     } catch {
       this.releaseAnalysisVideo();
@@ -121,7 +142,7 @@ export class BeatDetector {
     if (!video || !analyser || !frequencies || !previous) return;
 
     const now = performance.now();
-    if (now - this.lastProgressAt >= 1000) {
+    if (now - this.lastProgressAt >= PROGRESS_INTERVAL_MS) {
       this.lastProgressAt = now;
       this.callbacks.onProgress(video.currentTime);
     }
@@ -135,7 +156,7 @@ export class BeatDetector {
     if (now - this.lastSampleAt >= SAMPLE_INTERVAL_MS) {
       this.lastSampleAt = now;
       analyser.getByteFrequencyData(frequencies);
-      const upperBin = Math.min(180, Math.floor(frequencies.length * 0.42));
+      const upperBin = this.upperBin;
       let flux = 0;
       let energy = 0;
       for (let bin = 2; bin < upperBin; bin += 1) {
@@ -145,16 +166,13 @@ export class BeatDetector {
         previous[bin] = value;
       }
 
+      const time = video.currentTime;
       if (energy > 10) {
         this.signalSamples += 1;
-        this.firstSignalAt ??= video.currentTime;
+        this.firstSignalAt ??= time;
       }
-      this.frames.push({
-        time: video.currentTime,
-        novelty: energy < 10 ? 0 : flux / (upperBin - 2),
-      });
-      if (this.frames.length > MAX_FRAMES) this.frames.shift();
-      this.listenedSeconds = video.currentTime - this.startedAt;
+      this.pushFrame(time, energy < 10 ? 0 : flux / (upperBin - 2));
+      this.listenedSeconds = time - this.startedAt;
 
       if (this.listenedSeconds >= NO_AUDIO_TIMEOUT_SECONDS && this.signalSamples < 10) {
         this.releaseAnalysisVideo();
@@ -162,9 +180,10 @@ export class BeatDetector {
         return;
       }
 
-      if (this.listenedSeconds >= ANALYSIS_WINDOW_SECONDS && this.listenedSeconds - this.lastEstimateAt >= 2) {
+      if (this.listenedSeconds >= ANALYSIS_WINDOW_SECONDS && this.listenedSeconds - this.lastEstimateAt >= ESTIMATE_INTERVAL_SECONDS) {
         this.lastEstimateAt = this.listenedSeconds;
-        const estimate = estimateTempo(this.frames, video.currentTime);
+        const length = this.snapshotWindow(time);
+        const estimate = estimateTempo(this.windowTimes, this.windowNovelties, length);
         if (estimate) {
           this.foundTempo = true;
           this.releaseAnalysisVideo();
@@ -175,7 +194,31 @@ export class BeatDetector {
       }
     }
 
-    this.rafId = requestAnimationFrame(this.sample);
+    this.rafId = requestAnimationFrame(this.sampleBound);
+  }
+
+  private pushFrame(time: number, novelty: number): void {
+    this.frameTimes[this.frameHead] = time;
+    this.frameNovelties[this.frameHead] = novelty;
+    this.frameHead = this.frameHead + 1 === MAX_FRAMES ? 0 : this.frameHead + 1;
+    if (this.frameCount < MAX_FRAMES) this.frameCount += 1;
+  }
+
+  /** Copies frames inside the analysis window, oldest first, into the reusable scratch buffers. */
+  private snapshotWindow(currentTime: number): number {
+    const oldest = (this.frameHead - this.frameCount + MAX_FRAMES) % MAX_FRAMES;
+    let length = 0;
+    for (let offset = 0; offset < this.frameCount; offset += 1) {
+      const raw = oldest + offset;
+      const index = raw >= MAX_FRAMES ? raw - MAX_FRAMES : raw;
+      const frameTime = this.frameTimes[index] ?? 0;
+      if (currentTime - frameTime <= ANALYSIS_WINDOW_SECONDS) {
+        this.windowTimes[length] = frameTime;
+        this.windowNovelties[length] = this.frameNovelties[index] ?? 0;
+        length += 1;
+      }
+    }
+    return length;
   }
 
   private releaseAnalysisVideo(): void {
@@ -191,29 +234,40 @@ export class BeatDetector {
       this.analysisVideo = null;
     }
     this.analyser?.disconnect();
+    this.analyser = null;
     this.silentGain?.disconnect();
     this.silentGain = null;
   }
 }
 
-function estimateTempo(frames: AudioFrame[], currentTime: number): TempoWindow | null {
-  const window = frames.filter((frame) => currentTime - frame.time <= ANALYSIS_WINDOW_SECONDS);
-  if (window.length < 120) return null;
-  const envelope = window.map((frame) => frame.novelty);
-  const average = envelope.reduce((sum, value) => sum + value, 0) / envelope.length;
-  if (average < 0.03) return null;
+/**
+ * Pure tempo estimation over ordered frame samples. `length` frames live at the start of
+ * `times`/`novelties`; the beat period is derived from the real sample spacing so display
+ * refresh jitter cannot skew the BPM.
+ */
+export function estimateTempo(times: Float64Array, novelties: Float32Array, length: number): TempoWindow | null {
+  if (length < MIN_WINDOW_FRAMES) return null;
 
-  const centered = envelope.map((value) => value - average);
-  const sampleRate = 1000 / SAMPLE_INTERVAL_MS;
-  const minLag = Math.floor(sampleRate * 60 / 180);
-  const maxLag = Math.ceil(sampleRate * 60 / 60);
-  const correlations: number[] = [];
+  let total = 0;
+  for (let index = 0; index < length; index += 1) total += novelties[index] ?? 0;
+  const average = total / length;
+  if (average < MIN_AVERAGE_NOVELTY) return null;
+
+  const elapsed = (times[length - 1] ?? 0) - (times[0] ?? 0);
+  if (elapsed <= 0) return null;
+  const sampleRate = (length - 1) / elapsed;
+  const minLag = Math.max(1, Math.floor(sampleRate * 60 / MAX_BPM));
+  const maxLag = Math.min(length - 1, correlations.length - 1, Math.ceil(sampleRate * 60 / MIN_BPM));
+
+  for (let index = 0; index < length; index += 1) {
+    centered[index] = (novelties[index] ?? 0) - average;
+  }
 
   for (let lag = minLag; lag <= maxLag; lag += 1) {
     let product = 0;
     let leftPower = 0;
     let rightPower = 0;
-    for (let index = lag; index < centered.length; index += 1) {
+    for (let index = lag; index < length; index += 1) {
       const left = centered[index] ?? 0;
       const right = centered[index - lag] ?? 0;
       product += left * right;
@@ -228,7 +282,8 @@ function estimateTempo(frames: AudioFrame[], currentTime: number): TempoWindow |
   let bestScore = 0;
   for (let lag = minLag; lag <= maxLag; lag += 1) {
     const base = correlations[lag] ?? 0;
-    const doubleTempo = correlations[Math.round(lag / 2)] ?? 0;
+    const half = Math.round(lag / 2);
+    const doubleTempo = half >= minLag && half <= maxLag ? correlations[half] ?? 0 : 0;
     const score = base + doubleTempo * 0.02;
     const bpm = sampleRate * 60 / lag;
     if (score > bestScore + 0.04 || (Math.abs(score - bestScore) <= 0.04 && bpm > bestBpm)) {
@@ -238,13 +293,25 @@ function estimateTempo(frames: AudioFrame[], currentTime: number): TempoWindow |
     }
   }
 
-  if (bestLag === 0 || bestScore < 0.12) return null;
+  if (bestLag === 0 || bestScore < MIN_CORRELATION) return null;
+
+  let refinedLag = bestLag;
+  if (bestLag > minLag && bestLag < maxLag) {
+    const left = correlations[bestLag - 1] ?? 0;
+    const center = correlations[bestLag] ?? 0;
+    const right = correlations[bestLag + 1] ?? 0;
+    const curvature = left - 2 * center + right;
+    if (curvature < 0) {
+      const delta = 0.5 * (left - right) / curvature;
+      if (Math.abs(delta) <= 1) refinedLag = bestLag + delta;
+    }
+  }
 
   let strongestPhase = 0;
   let strongestPhaseScore = Number.NEGATIVE_INFINITY;
   for (let phase = 0; phase < bestLag; phase += 1) {
     let score = 0;
-    for (let index = phase; index < centered.length; index += bestLag) {
+    for (let index = phase; index < length; index += bestLag) {
       score += Math.max(0, centered[index] ?? 0);
     }
     if (score > strongestPhaseScore) {
@@ -255,11 +322,9 @@ function estimateTempo(frames: AudioFrame[], currentTime: number): TempoWindow |
 
   const beatTimes: number[] = [];
   const peakThreshold = Math.max(0.025, average * 0.5);
-  for (let index = strongestPhase; index < window.length; index += bestLag) {
-    const frame = window[index];
-    if (frame && (centered[index] ?? 0) >= peakThreshold) beatTimes.push(frame.time);
+  for (let index = strongestPhase; index < length; index += bestLag) {
+    if ((centered[index] ?? 0) >= peakThreshold) beatTimes.push(times[index] ?? 0);
   }
-  if (beatTimes.length < 5) return null;
-  return { bpm: Math.round(bestBpm), beatTimes };
+  if (beatTimes.length < MIN_BEATS) return null;
+  return { bpm: Math.round(sampleRate * 60 / refinedLag), beatTimes };
 }
-
