@@ -1,0 +1,17 @@
+[lint]
+plugins = ["./lint/plugin.js"]
+ignorePatterns = ["out/", ".next/", "public/", "node_modules/", "next-env.d.ts"]
+
+[lint.rules]
+"complexity" = ["error", { max = 15 }]
+"max-depth" = ["error", { max = 3 }]
+"max-params" = ["error", { max = 4 }]
+"max-lines-per-function" = ["error", { max = 100, skipBlankLines = true, skipComments = true }]
+"max-statements" = ["error", { max = 30 }]
+"max-nested-callbacks" = ["error", { max = 3 }]
+"poteto/no-prose-comments" = "error"
+"poteto/cognitive-complexity" = ["error", { ceiling = 22 }]
+
+[[lint.overrides]]
+files = ["*.test.ts"]
+rules = { "max-lines-per-function" = ["error", { max = 250, skipBlankLines = true, skipComments = true }], "max-statements" = ["error", { max = 100 }] }

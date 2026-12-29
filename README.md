@@ -11,6 +11,17 @@ bun run dev
 
 Open `http://localhost:3000/choreo-viewer/`.
 
+## Checks
+
+```sh
+bun lint
+bun test
+bunx tsc --noEmit
+bun run build
+```
+
+`bun lint` uses Bun's built-in linter configured by `bunfig.toml` and the local comment/complexity rules in `lint/plugin.js`. See `lint/README.md` for the rule list and thresholds.
+
 ## Build and deploy
 
 ```sh
@@ -33,5 +44,5 @@ The app ships a web app manifest, touch icon, and standalone display metadata un
 
 - Next.js App Router with static export
 - React and strict TypeScript
-- Bun package management
+- Bun package management and built-in linter
 - No backend, API routes, analytics, or media uploads
