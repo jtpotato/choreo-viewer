@@ -1,9 +1,29 @@
 "use client";
 
 import { ChangeEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BeatDetector } from "@/lib/beat-detector";
+import { analyzeTempo } from "@/lib/beat-detector";
 import { loadConfig, saveConfig } from "@/lib/config-store";
 import { formatTime } from "@/lib/format-time";
+import {
+  beatIndexToTime,
+  bpmAt,
+  buildBeatTimes,
+  buildUniformBeatTimes,
+  closestValue,
+  compareSavedLoops,
+  formatBeatPosition,
+  getBarTimes,
+  getBeatIndexAtTime,
+  mappedBarEnd,
+  mappedBarStart,
+  moveOnBarMap,
+  nearestIndex,
+  normalizeTempoMap,
+  removeTempoAt,
+  setTempoAt,
+  shiftBeatTimes,
+  snapToBar,
+} from "@/lib/tempo-map";
 import {
   formatBytes,
   getStorageEstimate,
@@ -18,7 +38,7 @@ import {
 } from "@/lib/video-storage";
 import { identifyVideo } from "@/lib/video-identity";
 import { listSavedVideos, removeSavedVideo, saveVideo, type SavedVideo } from "@/lib/video-library";
-import { DEFAULT_CONFIG, type PracticeConfig, type SavedLoop, type VideoIdentity } from "@/lib/types";
+import { DEFAULT_CONFIG, type PracticeConfig, type SavedLoop, type TempoSegment, type VideoIdentity } from "@/lib/types";
 
 const SPEED_PRESETS = [0.25, 0.5, 0.75, 1] as const;
 const MAX_TICK_COUNT = 120;
@@ -31,7 +51,7 @@ export function ChoreoViewer() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const selfieVideoRef = useRef<HTMLVideoElement>(null);
   const pickerRef = useRef<HTMLInputElement>(null);
-  const detectorRef = useRef<BeatDetector | null>(null);
+  const analysisAbortRef = useRef<AbortController | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const libraryRef = useRef<SavedVideo[]>([]);
   const sessionFilesRef = useRef(new Map<string, File>());
@@ -43,7 +63,6 @@ export function ChoreoViewer() {
   const loopBoundsRef = useRef<{ start: number | null; end: number | null }>({ start: null, end: null });
   const loopSeekPendingRef = useRef(false);
   const lastReportedTimeRef = useRef(0);
-  const detectedMessageRef = useRef("");
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [videoAspect, setVideoAspect] = useState<number | null>(null);
   const [identity, setIdentity] = useState<VideoIdentity | null>(null);
@@ -100,6 +119,11 @@ export function ChoreoViewer() {
 
   const beatDuration = useMemo(() => config.bpm ? 60 / config.bpm : 0, [config.bpm]);
   const barDuration = beatDuration * config.meter;
+  const currentBpm = useMemo(() => bpmAt(config.tempoMap, currentTime, config.bpm), [config.tempoMap, currentTime, config.bpm]);
+  const tempoSegments = useMemo<TempoSegment[]>(() => {
+    if (config.tempoMap.length > 0) return config.tempoMap;
+    return config.bpm ? [{ startTime: 0, bpm: config.bpm }] : [];
+  }, [config.bpm, config.tempoMap]);
 
   useEffect(() => {
     if (identity) saveConfig(identity.key, config);
@@ -282,33 +306,35 @@ export function ChoreoViewer() {
   }, [videoUrl, isPlaying]);
 
   useEffect(() => () => {
-    detectorRef.current?.stop();
+    analysisAbortRef.current?.abort();
+    analysisAbortRef.current = null;
     if (videoUrl) URL.revokeObjectURL(videoUrl);
   }, [videoUrl]);
 
-  useEffect(() => () => detectorRef.current?.destroy(), []);
+  useEffect(() => () => {
+    analysisAbortRef.current?.abort();
+    analysisAbortRef.current = null;
+  }, []);
 
   const updateConfig = useCallback((updates: Partial<PracticeConfig>) => {
     setConfig((previous) => ({ ...previous, ...updates }));
   }, []);
 
-  const updateBeatMap = useCallback((bpm: number, detectedBeatTimes: number[], firstSignalAt: number | null) => {
-    const interval = 60 / bpm;
-    let firstBeat = detectedBeatTimes[0] ?? firstSignalAt ?? 0;
-    if (firstSignalAt !== null) {
-      while (firstBeat - interval >= firstSignalAt - 0.08) firstBeat -= interval;
-    }
-    const beatTimes = buildUniformBeatTimes(videoRef.current?.duration || duration, bpm, firstBeat);
-    setConfig((previous) => {
-      return {
-        ...previous,
-        bpm,
-        beatTimes,
-        barTimes: getBarTimes(beatTimes, previous.meter),
-        beatOffset: firstBeat,
-      };
+  const applyTempoMap = useCallback((segments: TempoSegment[], nextOffset?: number) => {
+    const map = normalizeTempoMap(segments);
+    const songDuration = videoRef.current?.duration || duration;
+    const offset = nextOffset ?? config.beatOffset;
+    const primaryBpm = map.length > 0 ? map[0].bpm : config.bpm;
+    const beatTimes = map.length > 0
+      ? buildBeatTimes(map, songDuration, offset)
+      : primaryBpm ? buildUniformBeatTimes(songDuration, primaryBpm, offset) : [];
+    updateConfig({
+      tempoMap: map,
+      bpm: primaryBpm,
+      beatTimes,
+      barTimes: getBarTimes(beatTimes, config.meter),
     });
-  }, [duration]);
+  }, [config.beatOffset, config.bpm, config.meter, duration, updateConfig]);
 
   const openVideoFile = useCallback((file: File, videoIdentity: VideoIdentity) => {
     if (videoUrl) URL.revokeObjectURL(videoUrl);
@@ -323,7 +349,8 @@ export function ChoreoViewer() {
     setIsPlaying(false);
     setAnalysisMessage("");
     setError("");
-    detectorRef.current?.stop();
+    analysisAbortRef.current?.abort();
+    analysisAbortRef.current = null;
     setAnalyzing(false);
     try {
       localStorage.setItem(LAST_VIDEO_KEY, videoIdentity.key);
@@ -582,40 +609,69 @@ export function ChoreoViewer() {
     }
   }, []);
 
+  const cancelAnalysis = useCallback(() => {
+    analysisAbortRef.current?.abort();
+    analysisAbortRef.current = null;
+    setAnalyzing(false);
+  }, []);
+
   const startBeatAnalysis = useCallback(async () => {
     const video = videoRef.current;
-    if (!video) return;
-    if (!detectorRef.current) {
-      detectorRef.current = new BeatDetector({
-        onGrid: (bpm, beatTimes, firstSignalAt) => {
-          updateBeatMap(bpm, beatTimes, firstSignalAt);
-          detectedMessageRef.current = `Detected ${bpm} BPM`;
-          setAnalysisMessage(detectedMessageRef.current);
-        },
-        onProgress: (seconds) => {
-          setAnalysisMessage(`Listening ${formatTime(seconds)}`);
-        },
-        onFailure: (message) => {
-          setAnalysisMessage(message);
-          setAnalyzing(false);
-        },
-        onComplete: (foundTempo) => {
-          setAnalysisMessage(foundTempo ? detectedMessageRef.current || "Analysis complete" : "No steady beat found — enter a BPM manually.");
-          setAnalyzing(false);
-        },
-      });
-    }
-    detectedMessageRef.current = "";
+    if (!video || !videoUrl) return;
+    analysisAbortRef.current?.abort();
+    const controller = new AbortController();
+    analysisAbortRef.current = controller;
     setAnalyzing(true);
-    setAnalysisMessage("Listening 0:00");
+    setAnalysisMessage("Analyzing 0%");
+    const songDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : duration;
     try {
-      await detectorRef.current.start(video);
+      const result = await analyzeTempo(
+        { url: video.currentSrc || video.src || videoUrl, duration: songDuration },
+        {
+          onProgress: (fraction) => {
+            if (controller.signal.aborted) return;
+            const percent = Math.round(Math.max(0, Math.min(1, fraction)) * 100);
+            setAnalysisMessage(`Analyzing ${percent}%`);
+          },
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      if (!result) {
+        setAnalysisMessage("No clear pulse — enter BPM manually");
+        return;
+      }
+      const map = normalizeTempoMap(result.segments);
+      if (map.length === 0) {
+        setAnalysisMessage("No clear pulse — enter BPM manually");
+        return;
+      }
+      const primaryBpm = map[0].bpm;
+      const offset = result.firstSignalAt ?? 0;
+      const beatTimes = result.beatTimes.length > 0
+        ? result.beatTimes
+        : buildBeatTimes(map, songDuration, offset);
+      setConfig((previous) => ({
+        ...previous,
+        tempoMap: map,
+        bpm: primaryBpm,
+        beatTimes,
+        barTimes: getBarTimes(beatTimes, previous.meter),
+        beatOffset: offset,
+      }));
+      setAnalysisMessage(map.length > 1
+        ? `Detected ${primaryBpm} BPM · ${map.length} tempo changes`
+        : `Detected ${primaryBpm} BPM`);
     } catch {
-      detectorRef.current?.stop();
+      if (controller.signal.aborted) return;
       setAnalysisMessage("Audio analysis failed.");
-      setAnalyzing(false);
+    } finally {
+      if (analysisAbortRef.current === controller) {
+        analysisAbortRef.current = null;
+        setAnalyzing(false);
+      }
     }
-  }, [updateBeatMap]);
+  }, [duration, videoUrl]);
 
   const markLoopStart = useCallback(() => {
     const start = snapToBar(currentTime, config.bpm, config.beatOffset, config.barTimes, config.meter);
@@ -682,15 +738,19 @@ export function ChoreoViewer() {
 
   const saveSection = useCallback(() => {
     if (config.loopStart === null || config.loopEnd === null || !config.bpm) return;
-    const startBeat = getBeatIndexAtTime(config.loopStart, config.beatOffset, config.bpm);
-    const endBeat = getBeatIndexAtTime(config.loopEnd, config.beatOffset, config.bpm);
+    const startBeat = config.beatTimes.length > 0
+      ? Math.max(0, nearestIndex(config.beatTimes, config.loopStart))
+      : getBeatIndexAtTime(config.loopStart, config.beatOffset, config.bpm);
+    const endBeat = config.beatTimes.length > 0
+      ? Math.max(0, nearestIndex(config.beatTimes, config.loopEnd))
+      : getBeatIndexAtTime(config.loopEnd, config.beatOffset, config.bpm);
     if (endBeat <= startBeat) return;
     const id = typeof crypto !== "undefined" && "randomUUID" in crypto
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random()}`;
     const savedLoops = [...config.savedLoops, { id, startBeat, endBeat }].sort(compareSavedLoops);
     updateConfig({ savedLoops });
-  }, [config.beatOffset, config.bpm, config.loopEnd, config.loopStart, config.savedLoops, updateConfig]);
+  }, [config.beatOffset, config.beatTimes, config.bpm, config.loopEnd, config.loopStart, config.savedLoops, updateConfig]);
 
   const loadSection = useCallback((section: SavedLoop) => {
     if (!config.bpm) return;
@@ -710,35 +770,66 @@ export function ChoreoViewer() {
   const changeBeatOffset = useCallback((delta: number) => {
     const nextOffset = Math.max(0, config.beatOffset + delta);
     const appliedDelta = nextOffset - config.beatOffset;
-    const beatTimes = config.beatTimes.length
-      ? shiftBeatTimes(config.beatTimes, appliedDelta)
-      : config.bpm ? buildUniformBeatTimes(duration, config.bpm, nextOffset) : [];
+    const songDuration = videoRef.current?.duration || duration;
+    const beatTimes = config.tempoMap.length > 0
+      ? buildBeatTimes(config.tempoMap, songDuration, nextOffset)
+      : config.beatTimes.length
+        ? shiftBeatTimes(config.beatTimes, appliedDelta)
+        : config.bpm ? buildUniformBeatTimes(songDuration, config.bpm, nextOffset) : [];
     updateConfig({
       beatOffset: nextOffset,
       beatTimes,
       barTimes: getBarTimes(beatTimes, config.meter),
     });
-  }, [config.beatOffset, config.beatTimes, config.bpm, config.meter, duration, updateConfig]);
+  }, [config.beatOffset, config.beatTimes, config.bpm, config.meter, config.tempoMap, duration, updateConfig]);
 
   const saveManualBpm = useCallback(() => {
     if (bpmInput === "") {
       if (config.bpm === null) return;
-      detectorRef.current?.stop();
-      setAnalyzing(false);
-      updateConfig({ bpm: null, beatTimes: [], barTimes: [] });
+      cancelAnalysis();
+      updateConfig({ bpm: null, beatTimes: [], barTimes: [], tempoMap: [] });
       return;
     }
     const value = Number(bpmInput);
-    if (Number.isFinite(value)) {
-      const bpm = Math.max(60, Math.min(180, Math.round(value)));
-      if (bpm !== value) setAnalysisMessage(`Tempo is kept between 60 and 180 BPM — using ${bpm}.`);
-      if (bpm === config.bpm && config.beatTimes.length > 0) return;
-      detectorRef.current?.stop();
-      setAnalyzing(false);
-      const beatTimes = buildUniformBeatTimes(duration, bpm, config.beatOffset);
-      updateConfig({ bpm, beatTimes, barTimes: getBarTimes(beatTimes, config.meter) });
+    if (!Number.isFinite(value)) return;
+    if (value === config.bpm && config.beatTimes.length > 0) return;
+    const bpm = Math.max(30, Math.min(300, Math.round(value)));
+    if (bpm !== value) setAnalysisMessage(`Tempo is kept between 30 and 300 BPM — using ${bpm}.`);
+    cancelAnalysis();
+    const songDuration = videoRef.current?.duration || duration;
+    if (config.tempoMap.length > 0) {
+      const map = normalizeTempoMap(setTempoAt(config.tempoMap, 0, bpm));
+      const beatTimes = buildBeatTimes(map, songDuration, config.beatOffset);
+      updateConfig({
+        tempoMap: map,
+        bpm: map[0]?.bpm ?? bpm,
+        beatTimes,
+        barTimes: getBarTimes(beatTimes, config.meter),
+      });
+      return;
     }
-  }, [bpmInput, config.beatOffset, config.beatTimes.length, config.bpm, config.meter, duration, updateConfig]);
+    const beatTimes = buildUniformBeatTimes(songDuration, bpm, config.beatOffset);
+    updateConfig({ bpm, beatTimes, barTimes: getBarTimes(beatTimes, config.meter) });
+  }, [bpmInput, cancelAnalysis, config.beatOffset, config.beatTimes.length, config.bpm, config.meter, config.tempoMap, duration, updateConfig]);
+
+  const addTempoChange = useCallback((time: number, bpm: number) => {
+    const base = config.tempoMap.length > 0
+      ? config.tempoMap
+      : config.bpm ? [{ startTime: 0, bpm: config.bpm }] : [];
+    const next = base.length === 0 ? [{ startTime: 0, bpm }] : setTempoAt(base, time, bpm);
+    applyTempoMap(next);
+  }, [applyTempoMap, config.bpm, config.tempoMap]);
+
+  const editTempoChange = useCallback((index: number, bpm: number) => {
+    const segment = config.tempoMap[index];
+    if (!segment) return;
+    applyTempoMap(setTempoAt(config.tempoMap, segment.startTime, bpm));
+  }, [applyTempoMap, config.tempoMap]);
+
+  const deleteTempoChange = useCallback((index: number) => {
+    if (index <= 0) return;
+    applyTempoMap(removeTempoAt(config.tempoMap, index));
+  }, [applyTempoMap, config.tempoMap]);
 
   const clearLoop = useCallback(() => updateConfig({ loopStart: null, loopEnd: null }), [updateConfig]);
 
@@ -850,11 +941,10 @@ export function ChoreoViewer() {
         <aside className="tools-column" aria-label="Practice tools">
           <div className="panel beat-panel">
             <div className="tempo-display">
-              <label className="tempo-input-wrap"><span>BPM</span><input aria-label="Tempo in beats per minute" type="number" inputMode="numeric" enterKeyHint="done" min="60" max="180" value={bpmInput} placeholder="—" onChange={(event) => setBpmInput(event.target.value)} onBlur={saveManualBpm} onKeyDown={(event) => { if (event.key === "Enter") { event.currentTarget.blur(); } }} /></label>
+              <label className="tempo-input-wrap"><span>BPM</span><input aria-label="Tempo in beats per minute" type="number" inputMode="numeric" enterKeyHint="done" min="30" max="300" value={bpmInput} placeholder="—" onChange={(event) => setBpmInput(event.target.value)} onBlur={saveManualBpm} onKeyDown={(event) => { if (event.key === "Enter") { event.currentTarget.blur(); } }} /></label>
               <button className={`analyze-button ${analyzing ? "is-listening" : ""}`} onClick={() => {
                 if (analyzing) {
-                  detectorRef.current?.stop();
-                  setAnalyzing(false);
+                  cancelAnalysis();
                   setAnalysisMessage("");
                   return;
                 }
@@ -862,6 +952,10 @@ export function ChoreoViewer() {
               }} disabled={!videoUrl || duration === 0}>
                 <PulseIcon /> {analyzing ? "Stop" : "Detect"}
               </button>
+            </div>
+            <div className="tempo-now-row">
+              <span>NOW · {formatTime(currentTime)}</span>
+              <strong>{currentBpm ? `${currentBpm} BPM` : "—"}</strong>
             </div>
             {analysisMessage && <p className="analysis-status" role="status">{analysisMessage}</p>}
             {config.bpm && <div className="offset-row">
@@ -877,6 +971,15 @@ export function ChoreoViewer() {
                 <button className={config.meter === 3 ? "selected" : ""} aria-pressed={config.meter === 3} onClick={() => changeMeter(3)}>3/4</button>
               </div>
             </div>
+            <TempoChanges
+              segments={tempoSegments}
+              currentTime={currentTime}
+              currentBpm={currentBpm}
+              disabled={!videoUrl || duration === 0}
+              onAdd={addTempoChange}
+              onEdit={editTempoChange}
+              onDelete={deleteTempoChange}
+            />
           </div>
 
         </aside>
@@ -1034,33 +1137,134 @@ function LoopEditor({ config, currentTime, duration, bpm, bars, barDuration, ena
   </div>;
 }
 
-function snapToBar(time: number, bpm: number | null, offset: number, barTimes: number[], meter: 3 | 4): number {
-  if (barTimes.length > 0) return closestValue(barTimes, time) ?? Math.max(0, time);
-  const barDuration = bpm ? 60 / bpm * meter : 0;
-  if (!barDuration) return Math.max(0, time);
-  return Math.max(0, offset + Math.round((time - offset) / barDuration) * barDuration);
+interface TempoChangesProps {
+  segments: TempoSegment[];
+  currentTime: number;
+  currentBpm: number | null;
+  disabled: boolean;
+  onAdd: (time: number, bpm: number) => void;
+  onEdit: (index: number, bpm: number) => void;
+  onDelete: (index: number) => void;
 }
 
-function getBarTimes(beatTimes: number[], meter: 3 | 4): number[] {
-  return beatTimes.filter((_, index) => index % meter === 0);
+function parseTempoBpm(value: string): number | null {
+  if (value.trim() === "") return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return null;
+  return Math.max(30, Math.min(300, Math.round(parsed)));
 }
 
-function compareSavedLoops(left: SavedLoop, right: SavedLoop): number {
-  return left.startBeat - right.startBeat || left.endBeat - right.endBeat || left.id.localeCompare(right.id);
-}
+function TempoChanges({ segments, currentTime, currentBpm, disabled, onAdd, onEdit, onDelete }: TempoChangesProps) {
+  const [adding, setAdding] = useState(false);
+  const [addBpmInput, setAddBpmInput] = useState("");
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [editBpmInput, setEditBpmInput] = useState("");
+  const [confirmDeleteIndex, setConfirmDeleteIndex] = useState<number | null>(null);
 
-function formatBeatPosition(beatIndex: number, meter: 3 | 4): string {
-  const measure = Math.floor(beatIndex / meter) + 1;
-  const beat = (beatIndex % meter) + 1;
-  return `M${measure} B${beat}`;
-}
+  useEffect(() => {
+    if (editingIndex !== null && editingIndex >= segments.length) setEditingIndex(null);
+    if (confirmDeleteIndex !== null && confirmDeleteIndex >= segments.length) setConfirmDeleteIndex(null);
+  }, [confirmDeleteIndex, editingIndex, segments.length]);
 
-function getBeatIndexAtTime(time: number, offset: number, bpm: number): number {
-  return Math.max(0, Math.round((time - offset) / (60 / bpm)));
-}
+  const beginAdd = () => {
+    setEditingIndex(null);
+    setConfirmDeleteIndex(null);
+    setAddBpmInput(currentBpm ? String(currentBpm) : "");
+    setAdding(true);
+  };
 
-function beatIndexToTime(beatIndex: number, beatTimes: number[], offset: number, bpm: number): number {
-  return beatTimes[beatIndex] ?? Math.max(0, offset + beatIndex * (60 / bpm));
+  const submitAdd = () => {
+    const bpm = parseTempoBpm(addBpmInput);
+    if (bpm === null) return;
+    onAdd(currentTime, bpm);
+    setAdding(false);
+    setAddBpmInput("");
+  };
+
+  const beginEdit = (index: number, bpm: number) => {
+    setAdding(false);
+    setConfirmDeleteIndex(null);
+    setEditingIndex(index);
+    setEditBpmInput(String(bpm));
+  };
+
+  const submitEdit = (index: number) => {
+    const bpm = parseTempoBpm(editBpmInput);
+    if (bpm === null) return;
+    onEdit(index, bpm);
+    setEditingIndex(null);
+    setEditBpmInput("");
+  };
+
+  return <div className="tempo-changes">
+    <div className="tempo-changes-heading">
+      <span>TEMPO CHANGES</span>
+      <button disabled={disabled || adding} onClick={beginAdd}>Add change here</button>
+    </div>
+    {adding && <div className="tempo-change-add">
+      <label>
+        <span>At {formatPreciseTime(currentTime)}</span>
+        <input
+          aria-label="BPM for new tempo change"
+          type="number"
+          inputMode="numeric"
+          enterKeyHint="done"
+          min="30"
+          max="300"
+          value={addBpmInput}
+          placeholder="—"
+          autoFocus
+          onChange={(event) => setAddBpmInput(event.target.value)}
+          onKeyDown={(event) => { if (event.key === "Enter") submitAdd(); }}
+        />
+      </label>
+      <button className="primary" disabled={parseTempoBpm(addBpmInput) === null} onClick={submitAdd}>Add</button>
+      <button onClick={() => { setAdding(false); setAddBpmInput(""); }}>Cancel</button>
+    </div>}
+    {segments.length === 0 ? <p className="tempo-changes-empty">No tempo yet — detect or enter a BPM.</p> : <ol>
+      {segments.map((segment, index) => <li key={`${segment.startTime}-${index}`}>
+        {editingIndex === index ? <div className="tempo-segment-edit">
+          <span className="tempo-segment-time">{formatPreciseTime(segment.startTime)}</span>
+          <input
+            aria-label={`BPM from ${formatPreciseTime(segment.startTime)}`}
+            type="number"
+            inputMode="numeric"
+            enterKeyHint="done"
+            min="30"
+            max="300"
+            value={editBpmInput}
+            autoFocus
+            onChange={(event) => setEditBpmInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") submitEdit(index);
+              if (event.key === "Escape") setEditingIndex(null);
+            }}
+          />
+          <button className="primary" disabled={parseTempoBpm(editBpmInput) === null} onClick={() => submitEdit(index)}>Save</button>
+          <button onClick={() => setEditingIndex(null)}>Cancel</button>
+        </div> : <>
+          <div className="tempo-segment-info">
+            <span className="tempo-segment-time">{formatPreciseTime(segment.startTime)}</span>
+            <strong className="tempo-segment-bpm">{segment.bpm} BPM</strong>
+          </div>
+          {index > 0 && <button className="tempo-segment-edit-button" aria-label={`Edit tempo from ${formatPreciseTime(segment.startTime)}`} onClick={() => beginEdit(index, segment.bpm)}>Edit</button>}
+          {index > 0 && <button
+            className={`tempo-segment-delete ${confirmDeleteIndex === index ? "confirming" : ""}`}
+            aria-label={confirmDeleteIndex === index ? `Confirm deleting tempo change at ${formatPreciseTime(segment.startTime)}` : `Delete tempo change at ${formatPreciseTime(segment.startTime)}`}
+            onBlur={() => setConfirmDeleteIndex((current) => current === index ? null : current)}
+            onClick={() => {
+              if (confirmDeleteIndex === index) {
+                setConfirmDeleteIndex(null);
+                onDelete(index);
+              } else {
+                setConfirmDeleteIndex(index);
+              }
+            }}
+          >{confirmDeleteIndex === index ? "Delete?" : "×"}</button>}
+        </>}
+      </li>)}
+    </ol>}
+  </div>;
 }
 
 function formatMeasureBeat(time: number, config: PracticeConfig, bpm: number | null): string {
@@ -1110,57 +1314,6 @@ function formatBarLength(start: number, end: number, config: PracticeConfig, bar
     ? endIndex - startIndex
     : barDuration > 0 ? Math.max(1, Math.round((end - start) / barDuration)) : 1;
   return `${numberOfBars} ${numberOfBars === 1 ? "bar" : "bars"}`;
-}
-
-function buildUniformBeatTimes(duration: number, bpm: number, offset: number): number[] {
-  const interval = 60 / bpm;
-  const beatTimes: number[] = [];
-  for (let time = Math.max(0, offset); time <= duration; time += interval) {
-    beatTimes.push(Math.round(time * 1000) / 1000);
-  }
-  return beatTimes;
-}
-
-function shiftBeatTimes(beatTimes: number[], delta: number): number[] {
-  if (!delta) return beatTimes;
-  return beatTimes.map((time) => Math.max(0, time + delta));
-}
-
-function mappedBarEnd(barTimes: number[], start: number, bars: number): number | null {
-  const startIndex = nearestIndex(barTimes, start);
-  const endIndex = startIndex + bars;
-  return startIndex >= 0 ? barTimes[endIndex] ?? null : null;
-}
-
-function mappedBarStart(barTimes: number[], end: number, bars: number): number | null {
-  const endIndex = nearestIndex(barTimes, end);
-  const startIndex = endIndex - bars;
-  return endIndex >= 0 ? barTimes[startIndex] ?? null : null;
-}
-
-function moveOnBarMap(barTimes: number[], current: number, bars: number): number | null {
-  if (barTimes.length === 0) return null;
-  let index = 0;
-  while (index + 1 < barTimes.length && (barTimes[index + 1] ?? Infinity) <= current) index += 1;
-  return barTimes[index + bars] ?? null;
-}
-
-function nearestIndex(times: number[], target: number): number {
-  if (times.length === 0) return -1;
-  let low = 0;
-  let high = times.length - 1;
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    if ((times[middle] ?? 0) < target) low = middle + 1;
-    else high = middle;
-  }
-  if (low > 0 && Math.abs((times[low - 1] ?? 0) - target) <= Math.abs((times[low] ?? 0) - target)) return low - 1;
-  return low;
-}
-
-function closestValue(times: number[], target: number): number | null {
-  const index = nearestIndex(times, target);
-  return index >= 0 ? times[index] ?? null : null;
 }
 
 function UploadIcon() { return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14v5h14v-5" /></svg>; }

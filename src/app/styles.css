@@ -123,6 +123,29 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 8px; border: 1px sol
 .segmented-control { display: flex; gap: 2px; padding: 2px; background: #111213; border-radius: 3px; }
 .segmented-control button { padding: 4px 8px; color: #898b8a; background: none; border: 0; border-radius: 2px; font: 11px var(--mono); cursor: pointer; }
 .segmented-control button.selected { color: #e1e2de; background: #303233; }
+.tempo-now-row { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; padding-top: 8px; color: #8f9192; border-top: 1px solid #2a2c2d; font: 11px var(--mono); }
+.tempo-now-row strong { color: #d7d8d4; font-weight: 500; }
+.tempo-changes { margin-top: 9px; padding-top: 8px; border-top: 1px solid #2a2c2d; }
+.tempo-changes-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #8f9192; font: 11px var(--mono); }
+.tempo-changes-heading button { padding: 4px 7px; color: #c6c7c2; background: #252627; border: 1px solid #383a3b; border-radius: 3px; font: 11px var(--sans); cursor: pointer; }
+.tempo-changes-heading button:disabled { opacity: .45; cursor: default; }
+.tempo-change-add { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 7px; padding: 7px 8px; background: #202122; border: 1px solid #303233; border-radius: 3px; color: #9b9d9a; font: 11px var(--mono); }
+.tempo-change-add label { display: flex; align-items: center; gap: 6px; }
+.tempo-change-add input, .tempo-segment-edit input { width: 64px; height: 28px; padding: 0 6px; color: #e3e3df; background: #111213; border: 1px solid #343637; border-radius: 3px; font: 13px var(--mono); }
+.tempo-change-add button, .tempo-segment-edit button { height: 28px; padding: 0 8px; color: #c6c7c2; background: #252627; border: 1px solid #383a3b; border-radius: 3px; font: 11px var(--sans); cursor: pointer; }
+.tempo-change-add button:disabled, .tempo-segment-edit button:disabled { opacity: .45; cursor: default; }
+.tempo-change-add button.primary, .tempo-segment-edit button.primary { color: #161718; background: #d0d1cc; border-color: #d0d1cc; }
+.tempo-changes ol { display: grid; gap: 4px; margin: 7px 0 0; padding: 0; list-style: none; }
+.tempo-changes li { display: flex; align-items: center; gap: 4px; }
+.tempo-segment-info { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 8px; background: #202122; border: 1px solid #303233; border-radius: 3px; }
+.tempo-segment-time { color: #b5b6b2; font: 11px var(--mono); white-space: nowrap; }
+.tempo-segment-bpm { color: #d7d8d4; font: 12px var(--mono); font-weight: 500; white-space: nowrap; }
+.tempo-segment-edit { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; padding: 4px 6px; background: #202122; border: 1px solid #303233; border-radius: 3px; }
+.tempo-segment-edit .tempo-segment-time { margin-right: auto; }
+.tempo-segment-edit-button { height: 28px; padding: 0 8px; color: #c6c7c2; background: #252627; border: 1px solid #383a3b; border-radius: 3px; font: 11px var(--sans); cursor: pointer; }
+.tempo-segment-delete { width: 28px; height: 28px; color: #999b99; background: transparent; border: 0; border-radius: 3px; font-size: 16px; cursor: pointer; }
+.tempo-segment-delete:hover { background: #292b2c; }
+.tempo-changes-empty { margin: 8px 0 1px; color: #8f9192; font-size: 11px; }
 
 .loop-editor { margin: 0 0 12px; }
 .loop-controls { display: grid; grid-template-columns: minmax(155px, .5fr) minmax(260px, 1.5fr) auto; align-items: center; gap: 12px; padding: 8px 10px; background: var(--surface); border: 1px solid #292b2c; border-radius: 4px; }
@@ -249,9 +272,13 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 8px; border: 1px sol
   .control-row { padding-top: 10px; }
   .loop-footer button { padding: 8px 4px 8px 8px; }
   .saved-sections-heading button { padding-inline: 10px; }
+  .tempo-changes-heading button, .tempo-segment-edit-button, .tempo-change-add button, .tempo-segment-edit button { min-height: 44px; padding-inline: 12px; font-size: 12px; }
+  .tempo-change-add input, .tempo-segment-edit input { height: 44px; width: 76px; font-size: 16px; }
+  .tempo-segment-delete { width: 44px; height: 44px; font-size: 20px; }
+  .tempo-segment-info { min-height: 44px; }
   .offline-notice button { width: 44px; height: 44px; margin: -10px -8px -10px 0; }
   .speed-controls { flex-wrap: wrap; row-gap: 4px; }
   .custom-speed input { width: 88px; }
 }
 @media (max-width: 760px) { :root { --stage-max-h: 56svh; } }
-.library-remove.confirming, .saved-section-delete.confirming { width: auto; min-width: 48px; padding: 0 8px; color: #e2b0a8; background: #281d1b; border: 1px solid #47302d; border-radius: 3px; font: 11px var(--sans); white-space: nowrap; }
+.library-remove.confirming, .saved-section-delete.confirming, .tempo-segment-delete.confirming { width: auto; min-width: 48px; padding: 0 8px; color: #e2b0a8; background: #281d1b; border: 1px solid #47302d; border-radius: 3px; font: 11px var(--sans); white-space: nowrap; }
