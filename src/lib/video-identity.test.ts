@@ -51,4 +51,18 @@ describe("identifyVideo", () => {
     const small = await identifyVideo(makeFile(new Uint8Array([1, 2, 3])));
     expect(small.size).toBe(3);
   });
+
+  test("includes the file size in the key", async () => {
+    const short = await identifyVideo(makeFile(new Uint8Array(100).fill(1)));
+    const longer = await identifyVideo(makeFile(new Uint8Array(200).fill(1)));
+    expect(short.key).not.toBe(longer.key);
+    expect(longer.size).toBe(200);
+  });
+
+  test("only samples the head and tail of large files", async () => {
+    const base = new Uint8Array(400_000).fill(1);
+    const middleChanged = new Uint8Array(base);
+    middleChanged[200_000] = 9;
+    expect((await identifyVideo(makeFile(base))).key).toBe((await identifyVideo(makeFile(middleChanged))).key);
+  });
 });

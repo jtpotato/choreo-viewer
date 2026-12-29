@@ -7,8 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "bun test",
-    "bench:tempo": "bun run scripts/bench-tempo.ts"
+    "test": "bun test"
   },
   "dependencies": {
     "next": "15.5.28",

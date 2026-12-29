@@ -21,4 +21,12 @@ describe("formatTime", () => {
     expect(formatTime(Number.POSITIVE_INFINITY)).toBe("0:00");
     expect(formatTime(Number.NEGATIVE_INFINITY)).toBe("0:00");
   });
+
+  test("handles minute and hour boundaries without floating-point drift", () => {
+    expect(formatTime(119.999999)).toBe("1:59");
+    expect(formatTime(599.999)).toBe("9:59");
+    expect(formatTime(600)).toBe("10:00");
+    expect(formatTime(359999.9)).toBe("5999:59");
+    expect(formatTime(360000)).toBe("6000:00");
+  });
 });

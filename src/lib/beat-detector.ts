@@ -5,7 +5,7 @@ export interface BeatDetectorCallbacks {
   onComplete: (foundTempo: boolean) => void;
 }
 
-export interface AudioFrame {
+interface AudioFrame {
   time: number;
   novelty: number;
 }
@@ -196,17 +196,8 @@ export class BeatDetector {
   }
 }
 
-export function estimateTempo(frames: AudioFrame[], currentTime: number): TempoWindow | null {
-  if (!Number.isFinite(currentTime)) return null;
-  const window = frames
-    .filter((frame) => (
-      Number.isFinite(frame.time)
-      && Number.isFinite(frame.novelty)
-      && frame.time <= currentTime
-      && currentTime - frame.time <= ANALYSIS_WINDOW_SECONDS
-    ))
-    .map((frame) => ({ time: frame.time, novelty: Math.max(0, frame.novelty) }))
-    .sort((left, right) => left.time - right.time);
+function estimateTempo(frames: AudioFrame[], currentTime: number): TempoWindow | null {
+  const window = frames.filter((frame) => currentTime - frame.time <= ANALYSIS_WINDOW_SECONDS);
   if (window.length < 120) return null;
   const envelope = window.map((frame) => frame.novelty);
   const average = envelope.reduce((sum, value) => sum + value, 0) / envelope.length;

@@ -1,8 +1,23 @@
 import { DEFAULT_CONFIG, type PracticeConfig, type SavedLoop } from "./types";
 
-export function loadConfig(key: string, legacyKey?: string): PracticeConfig {
+export interface ConfigStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function resolveStorage(): ConfigStorage | null {
   try {
-    const saved = localStorage.getItem(key) ?? (legacyKey ? localStorage.getItem(legacyKey) : null);
+    return typeof localStorage === "undefined" ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function loadConfig(key: string, legacyKey?: string, storage?: ConfigStorage | null): PracticeConfig {
+  const target = storage === undefined ? resolveStorage() : storage;
+  if (!target) return freshDefault();
+  try {
+    const saved = target.getItem(key) ?? (legacyKey ? target.getItem(legacyKey) : null);
     if (!saved) return freshDefault();
     const parsed: unknown = JSON.parse(saved);
     if (!isPracticeConfig(parsed)) return freshDefault();
@@ -51,9 +66,11 @@ function numericTimes(value: unknown): number[] {
     : [];
 }
 
-export function saveConfig(key: string, config: PracticeConfig): void {
+export function saveConfig(key: string, config: PracticeConfig, storage?: ConfigStorage | null): void {
+  const target = storage === undefined ? resolveStorage() : storage;
+  if (!target) return;
   try {
-    localStorage.setItem(key, JSON.stringify(config));
+    target.setItem(key, JSON.stringify(config));
   } catch {
     // Private browsing and full storage can disable persistence; practice still works.
   }
