@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BeatDetector } from "@/lib/beat-detector";
 import { loadConfig, saveConfig } from "@/lib/config-store";
 import { formatTime } from "@/lib/format-time";
@@ -66,6 +66,8 @@ export function ChoreoViewer() {
   const [offlineNotice, setOfflineNotice] = useState("");
   const [saveProgress, setSaveProgress] = useState<Record<string, number>>({});
   const [storageSummary, setStorageSummary] = useState("");
+  const [pendingSongDelete, setPendingSongDelete] = useState<string | null>(null);
+  const [pipSupported, setPipSupported] = useState(false);
 
   const showOfflineNotice = useCallback((message: string) => {
     try {
@@ -188,6 +190,15 @@ export function ChoreoViewer() {
       document.removeEventListener("pointerdown", handlePointer);
       document.removeEventListener("keydown", handleKey);
     };
+  }, [libraryOpen]);
+
+  useEffect(() => {
+    const doc = document as Document & { pictureInPictureEnabled?: boolean };
+    setPipSupported(doc.pictureInPictureEnabled === true);
+  }, []);
+
+  useEffect(() => {
+    if (!libraryOpen) setPendingSongDelete(null);
   }, [libraryOpen]);
 
   useEffect(() => {
@@ -654,6 +665,17 @@ export function ChoreoViewer() {
     }
   }, []);
 
+  const togglePip = useCallback(async () => {
+    const video = videoRef.current as (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> }) | null;
+    if (!video?.requestPictureInPicture) return;
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else await video.requestPictureInPicture();
+    } catch {
+      setError("Picture in Picture isn't available for this video.");
+    }
+  }, []);
+
   const changeMeter = useCallback((meter: 3 | 4) => {
     updateConfig({ meter, barTimes: getBarTimes(config.beatTimes, meter) });
   }, [config.beatTimes, updateConfig]);
@@ -736,7 +758,19 @@ export function ChoreoViewer() {
             {savedVideos.length === 0 ? <span className="library-empty">No saved videos</span> : savedVideos.map((entry) => <div className="library-row" key={entry.id}>
               <button className="library-entry" role="menuitem" title={entry.name} onClick={() => void openSavedVideo(entry)}>{entry.name}</button>
               {savingIds.has(entry.id) ? <span className="library-badge saving">Saving {saveProgress[entry.id] !== undefined ? `${saveProgress[entry.id]}%` : "…"}</span> : offlineIds.has(entry.id) ? <span className="library-badge">Offline</span> : null}
-              <button className="library-remove" aria-label={`Remove ${entry.name} from songs`} onClick={() => void forgetVideo(entry.id)}>×</button>
+              <button
+                className={`library-remove ${pendingSongDelete === entry.id ? "confirming" : ""}`}
+                aria-label={pendingSongDelete === entry.id ? `Confirm removing ${entry.name} from songs` : `Remove ${entry.name} from songs`}
+                onBlur={() => setPendingSongDelete((current) => current === entry.id ? null : current)}
+                onClick={() => {
+                  if (pendingSongDelete === entry.id) {
+                    setPendingSongDelete(null);
+                    void forgetVideo(entry.id);
+                  } else {
+                    setPendingSongDelete(entry.id);
+                  }
+                }}
+              >{pendingSongDelete === entry.id ? "Delete?" : "×"}</button>
             </div>)}
             {offlineSupported && <p className="library-notice">
               <strong>Keep your own copy.</strong> Offline copies live in this browser only and iPad may clear them to free space. Keep each video in Photos or Files.
@@ -808,6 +842,8 @@ export function ChoreoViewer() {
             onToggle={togglePlayback}
             onSpeed={setPlaybackSpeed}
             onFullscreen={toggleFullscreen}
+            onPip={togglePip}
+            showPip={pipSupported}
           />}
         </section>
 
@@ -872,10 +908,12 @@ interface TransportProps {
   onToggle: () => void;
   onSpeed: (speed: number) => void;
   onFullscreen: () => void;
+  onPip: () => void;
+  showPip: boolean;
 }
 
-function TransportControls(props: TransportProps) {
-  const { speed, isPlaying, bpm, meter, onSkip, onToggle, onSpeed, onFullscreen } = props;
+const TransportControls = memo(function TransportControls(props: TransportProps) {
+  const { speed, isPlaying, bpm, meter, onSkip, onToggle, onSpeed, onFullscreen, onPip, showPip } = props;
   return <div className="transport">
     <div className="control-row">
       <div className="speed-controls" role="group" aria-label="Playback speed">
@@ -888,11 +926,12 @@ function TransportControls(props: TransportProps) {
         <button className="play-button" aria-label={isPlaying ? "Pause video" : "Play video"} onClick={onToggle}>{isPlaying ? <PauseIcon /> : <PlayIcon />}</button>
         <button className="skip-button" aria-label={`Forward two bars, ${meter * 2} counts`} onClick={() => onSkip(meter * 2)} disabled={!bpm}><SkipIcon /></button>
         <button className="skip-button" aria-label="Fullscreen video" onClick={onFullscreen}><FullscreenIcon /></button>
+        {showPip && <button className="skip-button" aria-label="Picture in Picture" onClick={onPip}><PipIcon /></button>}
       </div>
       <div className="counts-hint">{bpm ? <><span className="count-dot" />{meter * 2} counts <span>·</span> 2 bars</> : "DETECT BEAT TO COUNT"}</div>
     </div>
   </div>;
-}
+});
 
 interface LoopEditorProps {
   config: PracticeConfig;
@@ -917,7 +956,8 @@ function LoopEditor({ config, currentTime, duration, bpm, bars, barDuration, ena
   const loopStart = config.loopStart;
   const loopEnd = config.loopEnd;
   const active = loopStart !== null && loopEnd !== null;
-  const savedLoops = [...config.savedLoops].sort(compareSavedLoops);
+  const savedLoops = useMemo(() => [...config.savedLoops].sort(compareSavedLoops), [config.savedLoops]);
+  const [confirmSectionId, setConfirmSectionId] = useState<string | null>(null);
   const ticks = useMemo(() => {
     const barTimes = config.barTimes;
     const stride = Math.max(1, Math.ceil(barTimes.length / MAX_TICK_COUNT));
@@ -975,7 +1015,19 @@ function LoopEditor({ config, currentTime, duration, bpm, bars, barDuration, ena
             <strong>Section {index + 1}</strong>
             <span>{formatBeatPosition(section.startBeat, config.meter)} – {formatBeatPosition(section.endBeat, config.meter)}</span>
           </button>
-          <button className="saved-section-delete" aria-label={`Delete Section ${index + 1}`} onClick={() => onDeleteSection(section.id)}>×</button>
+          <button
+            className={`saved-section-delete ${confirmSectionId === section.id ? "confirming" : ""}`}
+            aria-label={confirmSectionId === section.id ? `Confirm deleting Section ${index + 1}` : `Delete Section ${index + 1}`}
+            onBlur={() => setConfirmSectionId((current) => current === section.id ? null : current)}
+            onClick={() => {
+              if (confirmSectionId === section.id) {
+                setConfirmSectionId(null);
+                onDeleteSection(section.id);
+              } else {
+                setConfirmSectionId(section.id);
+              }
+            }}
+          >{confirmSectionId === section.id ? "Delete?" : "×"}</button>
         </li>)}
       </ol> : <p>No saved sections</p>}
     </div>
@@ -1095,16 +1147,15 @@ function moveOnBarMap(barTimes: number[], current: number, bars: number): number
 
 function nearestIndex(times: number[], target: number): number {
   if (times.length === 0) return -1;
-  let closest = 0;
-  let distance = Math.abs((times[0] ?? 0) - target);
-  for (let index = 1; index < times.length; index += 1) {
-    const nextDistance = Math.abs((times[index] ?? 0) - target);
-    if (nextDistance < distance) {
-      closest = index;
-      distance = nextDistance;
-    }
+  let low = 0;
+  let high = times.length - 1;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if ((times[middle] ?? 0) < target) low = middle + 1;
+    else high = middle;
   }
-  return closest;
+  if (low > 0 && Math.abs((times[low - 1] ?? 0) - target) <= Math.abs((times[low] ?? 0) - target)) return low - 1;
+  return low;
 }
 
 function closestValue(times: number[], target: number): number | null {
@@ -1121,3 +1172,4 @@ function MirrorIcon() { return <svg viewBox="0 0 24 24" aria-hidden="true"><path
 function LibraryIcon() { return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h16M4 19h16" /></svg>; }
 function SkipIcon({ reverse = false }: { reverse?: boolean }) { return <svg className={reverse ? "reverse-icon" : ""} viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14l11-7zM19 5v14"/></svg>; }
 function FullscreenIcon() { return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" /></svg>; }
+function PipIcon() { return <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="1.5" /><rect x="12" y="12" width="7" height="5" rx="1" /></svg>; }
