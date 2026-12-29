@@ -1,36 +1,48 @@
-import { DEFAULT_CONFIG, type PracticeConfig } from "./types";
+import { DEFAULT_CONFIG, type PracticeConfig, type SavedLoop } from "./types";
 
 export function loadConfig(key: string, legacyKey?: string): PracticeConfig {
   try {
     const saved = localStorage.getItem(key) ?? (legacyKey ? localStorage.getItem(legacyKey) : null);
-    if (!saved) return DEFAULT_CONFIG;
+    if (!saved) return freshDefault();
     const parsed: unknown = JSON.parse(saved);
-    if (!isPracticeConfig(parsed)) return DEFAULT_CONFIG;
-    const beatTimes = numericTimes(parsed.beatTimes);
-    const barTimes = numericTimes(parsed.barTimes);
+    if (!isPracticeConfig(parsed)) return freshDefault();
     return {
       ...DEFAULT_CONFIG,
       ...parsed,
-      beatTimes,
-      barTimes,
+      beatTimes: numericTimes(parsed.beatTimes),
+      barTimes: numericTimes(parsed.barTimes),
       savedLoops: savedLoops(parsed.savedLoops),
     };
   } catch {
-    return DEFAULT_CONFIG;
+    return freshDefault();
   }
 }
 
-function savedLoops(value: unknown): PracticeConfig["savedLoops"] {
+function freshDefault(): PracticeConfig {
+  return { ...DEFAULT_CONFIG, beatTimes: [], barTimes: [], savedLoops: [] };
+}
+
+function savedLoops(value: unknown): SavedLoop[] {
   if (!Array.isArray(value)) return [];
-  return value.filter((loop): loop is PracticeConfig["savedLoops"][number] => (
-    !!loop
-    && typeof loop === "object"
-    && typeof (loop as { id?: unknown }).id === "string"
-    && Number.isInteger((loop as { startBeat?: unknown }).startBeat)
-    && Number.isInteger((loop as { endBeat?: unknown }).endBeat)
-    && (loop as { startBeat: number }).startBeat >= 0
-    && (loop as { endBeat: number }).endBeat > (loop as { startBeat: number }).startBeat
-  ));
+  const loops: SavedLoop[] = [];
+  for (const loop of value) {
+    if (
+      loop
+      && typeof loop === "object"
+      && typeof (loop as { id?: unknown }).id === "string"
+      && Number.isInteger((loop as { startBeat?: unknown }).startBeat)
+      && Number.isInteger((loop as { endBeat?: unknown }).endBeat)
+      && (loop as { startBeat: number }).startBeat >= 0
+      && (loop as { endBeat: number }).endBeat > (loop as { startBeat: number }).startBeat
+    ) {
+      loops.push({
+        id: (loop as SavedLoop).id,
+        startBeat: (loop as SavedLoop).startBeat,
+        endBeat: (loop as SavedLoop).endBeat,
+      });
+    }
+  }
+  return loops;
 }
 
 function numericTimes(value: unknown): number[] {
@@ -47,16 +59,20 @@ export function saveConfig(key: string, config: PracticeConfig): void {
   }
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
 function isPracticeConfig(value: unknown): value is PracticeConfig {
-  if (!value || typeof value !== "object") return false;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const config = value as Partial<PracticeConfig>;
   return (config.meter === 3 || config.meter === 4)
-    && (config.bpm === null || (typeof config.bpm === "number" && config.bpm > 0))
-    && typeof config.beatOffset === "number"
+    && (config.bpm === null || (isFiniteNumber(config.bpm) && config.bpm > 0))
+    && isFiniteNumber(config.beatOffset)
     && (config.beatTimes === undefined || Array.isArray(config.beatTimes))
     && (config.barTimes === undefined || Array.isArray(config.barTimes))
     && (config.mirrored === undefined || typeof config.mirrored === "boolean")
-    && (config.loopStart === null || typeof config.loopStart === "number")
-    && (config.loopEnd === null || typeof config.loopEnd === "number")
+    && (config.loopStart === null || isFiniteNumber(config.loopStart))
+    && (config.loopEnd === null || isFiniteNumber(config.loopEnd))
     && (config.savedLoops === undefined || Array.isArray(config.savedLoops));
 }

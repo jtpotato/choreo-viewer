@@ -10,27 +10,44 @@ export interface SavedVideo {
 const DATABASE_NAME = "choreo-viewer-library";
 const STORE_NAME = "videos";
 
+export function sortByRecentlyOpened(videos: SavedVideo[]): SavedVideo[] {
+  return [...videos].sort((left, right) => openedAt(right) - openedAt(left));
+}
+
+function openedAt(video: SavedVideo): number {
+  return Number.isFinite(video.lastOpenedAt) ? video.lastOpenedAt : Number.NEGATIVE_INFINITY;
+}
+
 export async function listSavedVideos(): Promise<SavedVideo[]> {
   const database = await openDatabase();
-  const records = await requestResult<SavedVideo[]>(database.transaction(STORE_NAME).objectStore(STORE_NAME).getAll());
-  database.close();
-  return records.sort((left, right) => right.lastOpenedAt - left.lastOpenedAt);
+  try {
+    const records = await requestResult<SavedVideo[]>(database.transaction(STORE_NAME).objectStore(STORE_NAME).getAll());
+    return sortByRecentlyOpened(Array.isArray(records) ? records : []);
+  } finally {
+    database.close();
+  }
 }
 
 export async function saveVideo(entry: SavedVideo): Promise<void> {
   const database = await openDatabase();
-  const transaction = database.transaction(STORE_NAME, "readwrite");
-  transaction.objectStore(STORE_NAME).put(entry);
-  await transactionDone(transaction);
-  database.close();
+  try {
+    const transaction = database.transaction(STORE_NAME, "readwrite");
+    transaction.objectStore(STORE_NAME).put(entry);
+    await transactionDone(transaction);
+  } finally {
+    database.close();
+  }
 }
 
 export async function removeSavedVideo(id: string): Promise<void> {
   const database = await openDatabase();
-  const transaction = database.transaction(STORE_NAME, "readwrite");
-  transaction.objectStore(STORE_NAME).delete(id);
-  await transactionDone(transaction);
-  database.close();
+  try {
+    const transaction = database.transaction(STORE_NAME, "readwrite");
+    transaction.objectStore(STORE_NAME).delete(id);
+    await transactionDone(transaction);
+  } finally {
+    database.close();
+  }
 }
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -46,6 +63,7 @@ function openDatabase(): Promise<IDBDatabase> {
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error("Could not open the video library."));
+    request.onblocked = () => reject(new Error("The video library is open in another tab."));
   });
 }
 
