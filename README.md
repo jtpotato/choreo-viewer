@@ -28,7 +28,7 @@ bun run build
 bun run build
 ```
 
-Next.js's static export (`output: "export"`) writes the site to `out/`. The `basePath` in `next.config.ts` controls the route and generated asset URLs, so publish the contents of `out/` under `/choreo-viewer/` or configure a rewrite from that prefix to the exported files.
+Next.js's static export (`output: "export"`) writes the site to `out/`, and Vercel serves that directory automatically for a Next.js project with static export enabled. The `basePath` in `next.config.ts` is `/choreo-viewer`, so the exported HTML references assets under `/choreo-viewer/` while the files themselves sit at the root of `out/`. The two rewrites in `vercel.json` map `/choreo-viewer` and `/choreo-viewer/*` to the exported files at `/`, so `https://choreo-viewer.vercel.app/choreo-viewer/` serves the app exactly like `http://localhost:3000/choreo-viewer/`.
 
 ## Local media and settings
 
