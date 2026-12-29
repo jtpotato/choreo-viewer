@@ -17,7 +17,7 @@ Open `http://localhost:3000/choreo-viewer/`.
 bun run build
 ```
 
-Next.js writes the static site to `out/`. On Vercel, deploy from the repository root; `vercel.json` explicitly serves `out/`, redirects the project root to `/choreo-viewer/`, and rewrites that prefix to the exported files. The `basePath` in `next.config.ts` controls the route and generated asset URLs. On other static hosts, publish the contents of `out/` under `/choreo-viewer/` or configure equivalent rewrites.
+Next.js's static export (`output: "export"`) writes the site to `out/`. The `basePath` in `next.config.ts` controls the route and generated asset URLs, so publish the contents of `out/` under `/choreo-viewer/` or configure a rewrite from that prefix to the exported files.
 
 ## Local media and settings
 
