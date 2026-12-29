@@ -3,24 +3,28 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BeatDetector } from "@/lib/beat-detector";
 import { loadConfig, saveConfig } from "@/lib/config-store";
-import { formatBytes } from "@/lib/format-bytes";
 import { formatTime } from "@/lib/format-time";
 import {
+  formatBytes,
   getStorageEstimate,
-  hasOfflineVideo,
   isOfflineStorageSupported,
+  listOfflineVideoNames,
+  offlineFileName,
   OfflineStorageError,
   readOfflineVideo,
   removeOfflineVideo,
   requestPersistentStorage,
   saveOfflineVideo,
-} from "@/lib/opfs-store";
+} from "@/lib/video-storage";
 import { identifyVideo } from "@/lib/video-identity";
 import { listSavedVideos, removeSavedVideo, saveVideo, type SavedVideo } from "@/lib/video-library";
 import { DEFAULT_CONFIG, type PracticeConfig, type SavedLoop, type VideoIdentity } from "@/lib/types";
 
 const SPEED_PRESETS = [0.25, 0.5, 0.75, 1] as const;
 const LAST_VIDEO_KEY = "choreo-viewer:last-video";
+const OFFLINE_NOTICE_DISMISSED_KEY = "choreo-viewer:offline-notice-dismissed";
+const OFFLINE_SAVED_NOTICE = "Saved for offline use — it reopens after a refresh. Keep your own copy in Photos or Files: iPad can clear browser storage at any time.";
+const OFFLINE_RESTORED_NOTICE = "Reopened from this browser's offline copy. Keep your own copy in Photos or Files: iPad can clear browser storage at any time.";
 
 export function ChoreoViewer() {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -52,7 +56,26 @@ export function ChoreoViewer() {
   const [offlineIds, setOfflineIds] = useState<Set<string>>(new Set());
   const [savingIds, setSavingIds] = useState<Set<string>>(new Set());
   const [offlineNotice, setOfflineNotice] = useState("");
+  const [saveProgress, setSaveProgress] = useState<Record<string, number>>({});
   const [storageSummary, setStorageSummary] = useState("");
+
+  const showOfflineNotice = useCallback((message: string) => {
+    try {
+      if (localStorage.getItem(OFFLINE_NOTICE_DISMISSED_KEY)) return;
+    } catch {
+      // Without localStorage the reminder still shows every time.
+    }
+    setOfflineNotice(message);
+  }, []);
+
+  const dismissOfflineNotice = useCallback(() => {
+    setOfflineNotice("");
+    try {
+      localStorage.setItem(OFFLINE_NOTICE_DISMISSED_KEY, "1");
+    } catch {
+      // Dismissal is only remembered when localStorage is available.
+    }
+  }, []);
 
   const refreshStorageSummary = useCallback(async () => {
     const estimate = await getStorageEstimate();
@@ -94,9 +117,9 @@ export function ChoreoViewer() {
       setSavedVideos(merged);
       if (!supported) return;
 
-      const stored = await Promise.all(merged.map(async (entry) => ({ id: entry.id, offline: await hasOfflineVideo(entry.id, entry.name) })));
+      const names = await listOfflineVideoNames();
       if (cancelled) return;
-      offlineIdsRef.current = new Set(stored.filter((entry) => entry.offline).map((entry) => entry.id));
+      offlineIdsRef.current = new Set(merged.filter((entry) => names.has(offlineFileName(entry.id, entry.name))).map((entry) => entry.id));
       setOfflineIds(new Set(offlineIdsRef.current));
       void refreshStorageSummary();
 
@@ -111,13 +134,14 @@ export function ChoreoViewer() {
       const file = await readOfflineVideo(lastEntry.id, lastEntry.name);
       if (file && !cancelled) {
         restoreVideoRef.current(file, { key: lastEntry.id, name: lastEntry.name, size: lastEntry.size, modifiedAt: lastEntry.modifiedAt });
+        showOfflineNotice(OFFLINE_RESTORED_NOTICE);
       }
     };
     void restoreLastVideo().catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [refreshStorageSummary]);
+  }, [refreshStorageSummary, showOfflineNotice]);
 
   useEffect(() => {
     const preview = selfieVideoRef.current;
@@ -218,11 +242,14 @@ export function ChoreoViewer() {
     savingIdsRef.current.add(id);
     setSavingIds(new Set(savingIdsRef.current));
     try {
-      await saveOfflineVideo(id, name, file);
+      await requestPersistentStorage();
+      await saveOfflineVideo(id, name, file, (fraction) => {
+        const percent = Math.round(fraction * 100);
+        setSaveProgress((previous) => previous[id] === percent ? previous : { ...previous, [id]: percent });
+      });
       offlineIdsRef.current.add(id);
       setOfflineIds(new Set(offlineIdsRef.current));
-      void requestPersistentStorage();
-      setOfflineNotice("Saved for offline use — it reopens after a refresh. Keep your own copy in Photos or Files: iPad can clear browser storage at any time.");
+      showOfflineNotice(OFFLINE_SAVED_NOTICE);
       void refreshStorageSummary();
     } catch (reason) {
       if (!(reason instanceof OfflineStorageError && reason.code === "unsupported")) {
@@ -231,8 +258,14 @@ export function ChoreoViewer() {
     } finally {
       savingIdsRef.current.delete(id);
       setSavingIds(new Set(savingIdsRef.current));
+      setSaveProgress((previous) => {
+        if (!(id in previous)) return previous;
+        const next = { ...previous };
+        delete next[id];
+        return next;
+      });
     }
-  }, [refreshStorageSummary]);
+  }, [refreshStorageSummary, showOfflineNotice]);
 
   const rememberVideo = useCallback(async (file: File, videoIdentity: VideoIdentity, handle?: FileSystemFileHandle) => {
     sessionFilesRef.current.set(videoIdentity.key, file);
@@ -591,7 +624,7 @@ export function ChoreoViewer() {
             <div className="library-divider" />
             {savedVideos.length === 0 ? <span className="library-empty">No saved videos</span> : savedVideos.map((entry) => <div className="library-row" key={entry.id}>
               <button className="library-entry" role="menuitem" title={entry.name} onClick={() => void openSavedVideo(entry)}>{entry.name}</button>
-              {savingIds.has(entry.id) ? <span className="library-badge saving">Saving</span> : offlineIds.has(entry.id) ? <span className="library-badge">Offline</span> : null}
+              {savingIds.has(entry.id) ? <span className="library-badge saving">Saving {saveProgress[entry.id] !== undefined ? `${saveProgress[entry.id]}%` : "…"}</span> : offlineIds.has(entry.id) ? <span className="library-badge">Offline</span> : null}
               <button className="library-remove" aria-label={`Remove ${entry.name} from songs`} onClick={() => void forgetVideo(entry.id)}>×</button>
             </div>)}
             {offlineSupported && <p className="library-notice">
@@ -607,7 +640,7 @@ export function ChoreoViewer() {
         <section className="practice-column" aria-label="Video practice player">
           {offlineNotice && <div className="offline-notice" role="status">
             <span>{offlineNotice}</span>
-            <button aria-label="Dismiss offline notice" onClick={() => setOfflineNotice("")}>×</button>
+            <button aria-label="Dismiss offline notice" onClick={dismissOfflineNotice}>×</button>
           </div>}
           <div className={`video-stage ${selfieEnabled ? "with-selfie" : ""}`}>
             <div className={`video-frame ${videoUrl ? "has-video" : ""}`}>
