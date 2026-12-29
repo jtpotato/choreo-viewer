@@ -21,6 +21,7 @@ import { listSavedVideos, removeSavedVideo, saveVideo, type SavedVideo } from "@
 import { DEFAULT_CONFIG, type PracticeConfig, type SavedLoop, type VideoIdentity } from "@/lib/types";
 
 const SPEED_PRESETS = [0.25, 0.5, 0.75, 1] as const;
+const MAX_TICK_COUNT = 120;
 const LAST_VIDEO_KEY = "choreo-viewer:last-video";
 const OFFLINE_NOTICE_DISMISSED_KEY = "choreo-viewer:offline-notice-dismissed";
 const OFFLINE_SAVED_NOTICE = "Saved for offline use — it reopens after a refresh. Keep your own copy in Photos or Files: iPad can clear browser storage at any time.";
@@ -37,7 +38,14 @@ export function ChoreoViewer() {
   const offlineIdsRef = useRef<Set<string>>(new Set());
   const savingIdsRef = useRef<Set<string>>(new Set());
   const restoreVideoRef = useRef<(file: File, videoIdentity: VideoIdentity) => void>(() => undefined);
+  const libraryMenuRef = useRef<HTMLDivElement>(null);
+  const libraryTriggerRef = useRef<HTMLButtonElement>(null);
+  const loopBoundsRef = useRef<{ start: number | null; end: number | null }>({ start: null, end: null });
+  const loopSeekPendingRef = useRef(false);
+  const lastReportedTimeRef = useRef(0);
+  const detectedMessageRef = useRef("");
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [videoAspect, setVideoAspect] = useState<number | null>(null);
   const [identity, setIdentity] = useState<VideoIdentity | null>(null);
   const [config, setConfig] = useState<PracticeConfig>(DEFAULT_CONFIG);
   const [duration, setDuration] = useState(0);
@@ -160,31 +168,107 @@ export function ChoreoViewer() {
   }, []);
 
   useEffect(() => {
+    if (!libraryOpen) return;
+    const closeMenu = () => setLibraryOpen(false);
+    const handlePointer = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && (libraryMenuRef.current?.contains(target) || libraryTriggerRef.current?.contains(target))) return;
+      closeMenu();
+    };
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      closeMenu();
+      libraryTriggerRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", handlePointer);
+    document.addEventListener("keydown", handleKey);
+    const firstItem = libraryMenuRef.current?.querySelector<HTMLElement>("button");
+    firstItem?.focus({ preventScroll: true });
+    return () => {
+      document.removeEventListener("pointerdown", handlePointer);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [libraryOpen]);
+
+  useEffect(() => {
+    loopBoundsRef.current = { start: config.loopStart, end: config.loopEnd };
+  }, [config.loopStart, config.loopEnd]);
+
+  useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    const update = () => {
-      let time = video.currentTime;
-      if (config.loopStart !== null && config.loopEnd !== null && time >= config.loopEnd) {
-        video.currentTime = config.loopStart;
-        time = config.loopStart;
-      }
+    const report = (time: number, force = false) => {
+      if (!force && Math.abs(time - lastReportedTimeRef.current) < 0.08) return;
+      lastReportedTimeRef.current = time;
       setCurrentTime(time);
     };
-    const metadata = () => setDuration(video.duration || 0);
-    let frameId: number | null = null;
-    const updateFrame = () => {
-      update();
-      frameId = window.requestAnimationFrame(updateFrame);
+    const wrapLoop = () => {
+      let time = video.currentTime;
+      const { start, end } = loopBoundsRef.current;
+      if (start !== null && end !== null && time >= end && !loopSeekPendingRef.current) {
+        loopSeekPendingRef.current = true;
+        video.currentTime = start;
+        time = start;
+      }
+      return time;
+    };
+    const update = () => report(wrapLoop(), video.paused);
+    const seeked = () => {
+      loopSeekPendingRef.current = false;
+      report(video.currentTime, true);
+    };
+    const metadata = () => {
+      const width = video.videoWidth;
+      const height = video.videoHeight;
+      setDuration(video.duration || 0);
+      setVideoAspect(width > 0 && height > 0 ? Math.min(16 / 9, Math.max(9 / 16, width / height)) : null);
+      report(video.currentTime, true);
+    };
+    const handleError = () => {
+      const code = video.error?.code;
+      if (code === 1) return;
+      setError(code === 2
+        ? "This video could not be loaded — check it is still available, then open it again."
+        : "Safari can't play this video format. Try an MP4 (H.264) copy of the file.");
+      setIsPlaying(false);
     };
     video.addEventListener("timeupdate", update);
+    video.addEventListener("seeked", seeked);
     video.addEventListener("loadedmetadata", metadata);
-    if (isPlaying) frameId = window.requestAnimationFrame(updateFrame);
+    video.addEventListener("error", handleError);
+    if (video.readyState >= 1) metadata();
     return () => {
       video.removeEventListener("timeupdate", update);
+      video.removeEventListener("seeked", seeked);
       video.removeEventListener("loadedmetadata", metadata);
+      video.removeEventListener("error", handleError);
+    };
+  }, [videoUrl]);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    const video = videoRef.current;
+    if (!video) return;
+    let frameId: number | null = null;
+    const updateFrame = () => {
+      const { start, end } = loopBoundsRef.current;
+      let time = video.currentTime;
+      if (start !== null && end !== null && time >= end && !loopSeekPendingRef.current) {
+        loopSeekPendingRef.current = true;
+        video.currentTime = start;
+        time = start;
+      }
+      if (Math.abs(time - lastReportedTimeRef.current) >= 0.08) {
+        lastReportedTimeRef.current = time;
+        setCurrentTime(time);
+      }
+      frameId = window.requestAnimationFrame(updateFrame);
+    };
+    frameId = window.requestAnimationFrame(updateFrame);
+    return () => {
       if (frameId !== null) window.cancelAnimationFrame(frameId);
     };
-  }, [videoUrl, config.loopStart, config.loopEnd, isPlaying]);
+  }, [videoUrl, isPlaying]);
 
   useEffect(() => () => {
     detectorRef.current?.stop();
@@ -222,6 +306,9 @@ export function ChoreoViewer() {
     setConfig(loadConfig(videoIdentity.key, videoIdentity.key.replace("choreo-viewer:v1:", "eightcount:v1:")));
     setDuration(0);
     setCurrentTime(0);
+    setVideoAspect(null);
+    loopSeekPendingRef.current = false;
+    lastReportedTimeRef.current = 0;
     setIsPlaying(false);
     setAnalysisMessage("");
     setError("");
@@ -491,23 +578,25 @@ export function ChoreoViewer() {
       detectorRef.current = new BeatDetector({
         onGrid: (bpm, beatTimes, firstSignalAt) => {
           updateBeatMap(bpm, beatTimes, firstSignalAt);
-          setAnalysisMessage(`${bpm} BPM`);
+          detectedMessageRef.current = `Detected ${bpm} BPM`;
+          setAnalysisMessage(detectedMessageRef.current);
         },
         onProgress: (seconds) => {
-          setAnalysisMessage(`Analyzing ${formatTime(seconds)}`);
+          setAnalysisMessage(`Listening ${formatTime(seconds)}`);
         },
         onFailure: (message) => {
           setAnalysisMessage(message);
           setAnalyzing(false);
         },
         onComplete: (foundTempo) => {
-          setAnalysisMessage(foundTempo ? "Analysis complete" : "No steady beat found");
+          setAnalysisMessage(foundTempo ? detectedMessageRef.current || "Analysis complete" : "No steady beat found — enter a BPM manually.");
           setAnalyzing(false);
         },
       });
     }
+    detectedMessageRef.current = "";
     setAnalyzing(true);
-    setAnalysisMessage("Analyzing 0:00");
+    setAnalysisMessage("Listening 0:00");
     try {
       await detectorRef.current.start(video);
     } catch {
@@ -543,7 +632,26 @@ export function ChoreoViewer() {
 
   const seekTo = useCallback((time: number) => {
     if (videoRef.current) videoRef.current.currentTime = time;
+    lastReportedTimeRef.current = time;
     setCurrentTime(time);
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const doc = document as Document & { webkitFullscreenElement?: Element; webkitExitFullscreen?: () => void };
+    const webkitVideo = video as HTMLVideoElement & { webkitEnterFullscreen?: () => void };
+    if (document.fullscreenElement || doc.webkitFullscreenElement) {
+      if (doc.webkitExitFullscreen) doc.webkitExitFullscreen();
+      else void document.exitFullscreen?.();
+      return;
+    }
+    const target = video.parentElement ?? video;
+    if (target.requestFullscreen) {
+      void target.requestFullscreen().catch(() => webkitVideo.webkitEnterFullscreen?.());
+    } else {
+      webkitVideo.webkitEnterFullscreen?.();
+    }
   }, []);
 
   const changeMeter = useCallback((meter: 3 | 4) => {
@@ -601,6 +709,7 @@ export function ChoreoViewer() {
     const value = Number(bpmInput);
     if (Number.isFinite(value)) {
       const bpm = Math.max(60, Math.min(180, Math.round(value)));
+      if (bpm !== value) setAnalysisMessage(`Tempo is kept between 60 and 180 BPM — using ${bpm}.`);
       if (bpm === config.bpm && config.beatTimes.length > 0) return;
       detectorRef.current?.stop();
       setAnalyzing(false);
@@ -619,9 +728,9 @@ export function ChoreoViewer() {
         <div className="header-actions">
           <button className={`text-button selfie-button ${selfieEnabled ? "active" : ""}`} aria-label={selfieEnabled ? "Close selfie camera" : "Open selfie camera"} aria-pressed={selfieEnabled} onClick={() => void toggleSelfie()}><SelfieIcon /><span>Selfie</span></button>
           {videoUrl && <button className={`text-button mirror-button ${config.mirrored ? "active" : ""}`} aria-label="Mirror choreography video" title="Mirror" aria-pressed={config.mirrored} onClick={() => updateConfig({ mirrored: !config.mirrored })}><MirrorIcon /><span>Mirror</span></button>}
-          <button className="text-button library-trigger" aria-label="Songs" aria-expanded={libraryOpen} onClick={() => setLibraryOpen((open) => !open)}><LibraryIcon /><span>Songs</span> <span className="menu-chevron">▾</span></button>
+          <button ref={libraryTriggerRef} className="text-button library-trigger" aria-label="Songs" aria-expanded={libraryOpen} aria-haspopup="true" onClick={() => setLibraryOpen((open) => !open)}><LibraryIcon /><span>Songs</span> <span className="menu-chevron">▾</span></button>
           <button className="text-button open-video-button" aria-label="Open video" onClick={() => void openPicker()}><UploadIcon /><span>Open video</span></button>
-          {libraryOpen && <div className="video-library-menu" role="menu" aria-label="Song library">
+          {libraryOpen && <div ref={libraryMenuRef} className="video-library-menu" role="menu" aria-label="Song library">
             <button className="library-add" role="menuitem" onClick={() => void openPicker()}><UploadIcon /> Add videos</button>
             <div className="library-divider" />
             {savedVideos.length === 0 ? <span className="library-empty">No saved videos</span> : savedVideos.map((entry) => <div className="library-row" key={entry.id}>
@@ -645,19 +754,24 @@ export function ChoreoViewer() {
             <button aria-label="Dismiss offline notice" onClick={dismissOfflineNotice}>×</button>
           </div>}
           <div className={`video-stage ${selfieEnabled ? "with-selfie" : ""}`}>
-            <div className={`video-frame ${videoUrl ? "has-video" : ""}`}>
+            <div
+              className={`video-frame ${videoUrl ? "has-video" : ""} ${videoAspect ? "has-aspect" : ""}`}
+              style={videoAspect ? { aspectRatio: String(videoAspect), maxWidth: `calc(var(--stage-max-h, 70svh) * ${videoAspect})` } : undefined}
+            >
               {videoUrl ? (
                 <video
                   ref={videoRef}
                   className={config.mirrored ? "is-mirrored" : ""}
                   src={videoUrl}
+                  aria-label={identity?.name ? `Choreography video: ${identity.name}` : "Choreography video"}
                   playsInline
                   preload="metadata"
+                  onClick={() => void togglePlayback()}
                   onPlay={() => setIsPlaying(true)}
                   onPause={() => setIsPlaying(false)}
                   onEnded={() => setIsPlaying(false)}
                 />
-              ) : <WelcomeCard onChoose={() => void openPicker()} />}
+              ) : <WelcomeCard onChoose={() => void openPicker()} hasSongs={savedVideos.length > 0} onSongs={() => setLibraryOpen(true)} />}
             </div>
             {selfieEnabled && <div className="selfie-frame">
               <video ref={selfieVideoRef} className="selfie-video" autoPlay muted playsInline aria-label="Selfie camera preview" />
@@ -678,6 +792,7 @@ export function ChoreoViewer() {
             onMarkEnd={markLoopEnd}
             onClear={clearLoop}
             onSeek={seekTo}
+            onScrub={seekTo}
             onSaveSection={saveSection}
             onLoadSection={loadSection}
             onDeleteSection={deleteSection}
@@ -692,13 +807,14 @@ export function ChoreoViewer() {
             onSkip={seekByCounts}
             onToggle={togglePlayback}
             onSpeed={setPlaybackSpeed}
+            onFullscreen={toggleFullscreen}
           />}
         </section>
 
         <aside className="tools-column" aria-label="Practice tools">
           <div className="panel beat-panel">
             <div className="tempo-display">
-              <label className="tempo-input-wrap"><span>BPM</span><input aria-label="Tempo in beats per minute" type="number" inputMode="numeric" min="60" max="180" value={bpmInput} placeholder="—" onChange={(event) => setBpmInput(event.target.value)} onBlur={saveManualBpm} /></label>
+              <label className="tempo-input-wrap"><span>BPM</span><input aria-label="Tempo in beats per minute" type="number" inputMode="numeric" enterKeyHint="done" min="60" max="180" value={bpmInput} placeholder="—" onChange={(event) => setBpmInput(event.target.value)} onBlur={saveManualBpm} onKeyDown={(event) => { if (event.key === "Enter") { event.currentTarget.blur(); } }} /></label>
               <button className={`analyze-button ${analyzing ? "is-listening" : ""}`} onClick={() => {
                 if (analyzing) {
                   detectorRef.current?.stop();
@@ -721,8 +837,8 @@ export function ChoreoViewer() {
             <div className="meter-row">
               <span>METER</span>
               <div className="segmented-control" role="group" aria-label="Time signature">
-                <button className={config.meter === 4 ? "selected" : ""} onClick={() => changeMeter(4)}>4/4</button>
-                <button className={config.meter === 3 ? "selected" : ""} onClick={() => changeMeter(3)}>3/4</button>
+                <button className={config.meter === 4 ? "selected" : ""} aria-pressed={config.meter === 4} onClick={() => changeMeter(4)}>4/4</button>
+                <button className={config.meter === 3 ? "selected" : ""} aria-pressed={config.meter === 3} onClick={() => changeMeter(3)}>3/4</button>
               </div>
             </div>
           </div>
@@ -733,10 +849,16 @@ export function ChoreoViewer() {
   );
 }
 
-function WelcomeCard({ onChoose }: { onChoose: () => void }) {
+function WelcomeCard({ onChoose, hasSongs, onSongs }: { onChoose: () => void; hasSongs: boolean; onSongs: () => void }) {
   return <div className="welcome-card">
     <div className="welcome-content">
-      <button className="primary-button" onClick={onChoose}><UploadIcon /> Choose video</button>
+      <h1>Practice with your own choreography</h1>
+      <p>Open a video, tap Detect to find the beat, then loop any section and slow it down.</p>
+      <div className="welcome-actions">
+        <button className="primary-button" onClick={onChoose}><UploadIcon /> Choose video</button>
+        {hasSongs && <button className="secondary-button" onClick={onSongs}>Open saved song</button>}
+      </div>
+      <p className="welcome-note">Videos stay on this device. Keep your originals in Photos or Files as a backup.</p>
     </div>
   </div>;
 }
@@ -749,21 +871,23 @@ interface TransportProps {
   onSkip: (counts: number) => void;
   onToggle: () => void;
   onSpeed: (speed: number) => void;
+  onFullscreen: () => void;
 }
 
 function TransportControls(props: TransportProps) {
-  const { speed, isPlaying, bpm, meter, onSkip, onToggle, onSpeed } = props;
+  const { speed, isPlaying, bpm, meter, onSkip, onToggle, onSpeed, onFullscreen } = props;
   return <div className="transport">
     <div className="control-row">
-      <div className="speed-controls" aria-label="Playback speed">
+      <div className="speed-controls" role="group" aria-label="Playback speed">
         <span className="control-label">SPEED</span>
-        {SPEED_PRESETS.map((preset) => <button key={preset} className={speed === preset ? "active" : ""} onClick={() => onSpeed(preset)}>{preset}×</button>)}
+        {SPEED_PRESETS.map((preset) => <button key={preset} className={speed === preset ? "active" : ""} aria-pressed={speed === preset} onClick={() => onSpeed(preset)}>{preset}×</button>)}
         <label className="custom-speed"><input aria-label="Custom playback speed" type="range" min="0.25" max="2" step="0.05" value={speed} onChange={(event) => onSpeed(Number(event.target.value))} /><span>{speed.toFixed(2)}×</span></label>
       </div>
       <div className="center-controls">
         <button className="skip-button" aria-label={`Back two bars, ${meter * 2} counts`} onClick={() => onSkip(-meter * 2)} disabled={!bpm}><SkipIcon reverse /></button>
         <button className="play-button" aria-label={isPlaying ? "Pause video" : "Play video"} onClick={onToggle}>{isPlaying ? <PauseIcon /> : <PlayIcon />}</button>
         <button className="skip-button" aria-label={`Forward two bars, ${meter * 2} counts`} onClick={() => onSkip(meter * 2)} disabled={!bpm}><SkipIcon /></button>
+        <button className="skip-button" aria-label="Fullscreen video" onClick={onFullscreen}><FullscreenIcon /></button>
       </div>
       <div className="counts-hint">{bpm ? <><span className="count-dot" />{meter * 2} counts <span>·</span> 2 bars</> : "DETECT BEAT TO COUNT"}</div>
     </div>
@@ -783,24 +907,56 @@ interface LoopEditorProps {
   onMarkEnd: () => void;
   onClear: () => void;
   onSeek: (time: number) => void;
+  onScrub: (time: number) => void;
   onSaveSection: () => void;
   onLoadSection: (section: SavedLoop) => void;
   onDeleteSection: (id: string) => void;
 }
 
-function LoopEditor({ config, currentTime, duration, bpm, bars, barDuration, enabled, onBars, onMarkStart, onMarkEnd, onClear, onSeek, onSaveSection, onLoadSection, onDeleteSection }: LoopEditorProps) {
+function LoopEditor({ config, currentTime, duration, bpm, bars, barDuration, enabled, onBars, onMarkStart, onMarkEnd, onClear, onSeek, onScrub, onSaveSection, onLoadSection, onDeleteSection }: LoopEditorProps) {
   const loopStart = config.loopStart;
   const loopEnd = config.loopEnd;
   const active = loopStart !== null && loopEnd !== null;
   const savedLoops = [...config.savedLoops].sort(compareSavedLoops);
+  const ticks = useMemo(() => {
+    const barTimes = config.barTimes;
+    const stride = Math.max(1, Math.ceil(barTimes.length / MAX_TICK_COUNT));
+    return barTimes.filter((_, index) => index % stride === 0);
+  }, [config.barTimes]);
+  const scrubbingRef = useRef<number | null>(null);
+  const commitScrub = () => {
+    if (scrubbingRef.current === null) return;
+    const value = scrubbingRef.current;
+    scrubbingRef.current = null;
+    onSeek(snapToBar(value, config.bpm, config.beatOffset, config.barTimes, config.meter));
+  };
   return <div className="loop-editor">
     <div className={`loop-track ${active ? "loop-active" : ""}`}>
       <div className="timeline-rail">
         <div className="track-line" />
-        <div className="track-ticks">{config.barTimes.map((time) => <i key={time} style={{ left: `${duration ? time / duration * 100 : 0}%` }} />)}</div>
+        <div className="track-ticks">{ticks.map((time, index) => <i key={index} style={{ left: `${duration ? time / duration * 100 : 0}%` }} />)}</div>
         {active && duration > 0 && <div className="loop-region" style={{ left: `${loopStart! / duration * 100}%`, width: `${(loopEnd! - loopStart!) / duration * 100}%` }}><span>A</span><span>B</span></div>}
       </div>
-      <input className="timeline-seek" aria-label="Seek and snap to nearest bar" type="range" min="0" max={duration || 1} step="0.02" value={Math.min(currentTime, duration || 1)} onChange={(event) => onSeek(snapToBar(Number(event.target.value), config.bpm, config.beatOffset, config.barTimes, config.meter))} disabled={!enabled || duration === 0} />
+      <input
+        className="timeline-seek"
+        aria-label="Seek and snap to nearest bar"
+        aria-valuetext={`${formatTime(currentTime)} · ${formatMeasureBeat(currentTime, config, bpm)}`}
+        type="range"
+        min="0"
+        max={duration || 1}
+        step="0.02"
+        value={Math.min(currentTime, duration || 1)}
+        onChange={(event) => {
+          const value = Number(event.target.value);
+          scrubbingRef.current = value;
+          onScrub(value);
+        }}
+        onPointerUp={commitScrub}
+        onTouchEnd={commitScrub}
+        onKeyUp={commitScrub}
+        onBlur={commitScrub}
+        disabled={!enabled || duration === 0}
+      />
     </div>
     <div className="timeline-timecodes"><span className="timeline-current"><time>{formatTime(currentTime)}</time><span>{formatMeasureBeat(currentTime, config, bpm)}</span></span><span>{formatTime(duration)}</span></div>
     <div className="loop-controls">
@@ -964,3 +1120,4 @@ function PulseIcon() { return <svg viewBox="0 0 24 24" aria-hidden="true"><path 
 function MirrorIcon() { return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M4 7h5v10H4zM15 7h5v10h-5z" /></svg>; }
 function LibraryIcon() { return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h16M4 19h16" /></svg>; }
 function SkipIcon({ reverse = false }: { reverse?: boolean }) { return <svg className={reverse ? "reverse-icon" : ""} viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14l11-7zM19 5v14"/></svg>; }
+function FullscreenIcon() { return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" /></svg>; }
