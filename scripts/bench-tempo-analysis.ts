@@ -50,9 +50,15 @@ function addSnare(buffer: Float32Array, time: number, amplitude: number, random:
   }
 }
 
-function addTone(buffer: Float32Array, time: number, duration: number, frequency: number, amplitude: number): void {
+interface Tone {
+  duration: number;
+  frequency: number;
+  amplitude: number;
+}
+
+function addTone(buffer: Float32Array, time: number, tone: Tone): void {
   const start = Math.round(time * SR);
-  const length = Math.round(duration * SR);
+  const length = Math.round(tone.duration * SR);
   for (let i = 0; i < length; i += 1) {
     const index = start + i;
     if (index < 0 || index >= buffer.length) continue;
@@ -60,7 +66,7 @@ function addTone(buffer: Float32Array, time: number, duration: number, frequency
     const envelope = Math.min(1, x * 20) * Math.exp(-x * 2);
     buffer[index] =
       (buffer[index] ?? 0) +
-      amplitude * envelope * (Math.sin(2 * Math.PI * frequency * x) + 0.4 * Math.sin(2 * Math.PI * frequency * 2 * x));
+      tone.amplitude * envelope * (Math.sin(2 * Math.PI * tone.frequency * x) + 0.4 * Math.sin(2 * Math.PI * tone.frequency * 2 * x));
   }
 }
 
@@ -188,12 +194,12 @@ console.log("accuracy (synthetic PCM at 11025 Hz):");
         addHat(buffer, t + period / 2, 0.25, random);
       }
       for (let t = 0; t < 60; t += 2.2) {
-        addTone(buffer, t, 2, 196, 0.12);
-        addTone(buffer, t, 2, 247, 0.1);
-        addTone(buffer, t, 2, 294, 0.1);
+        addTone(buffer, t, { duration: 2, frequency: 196, amplitude: 0.12 });
+        addTone(buffer, t, { duration: 2, frequency: 247, amplitude: 0.1 });
+        addTone(buffer, t, { duration: 2, frequency: 294, amplitude: 0.1 });
       }
       for (let t = 0.2; t < 60; t += period / 2) {
-        addTone(buffer, t, 0.2, 110 + (Math.floor(t * 2) % 3) * 40, 0.14);
+        addTone(buffer, t, { duration: 0.2, frequency: 110 + (Math.floor(t * 2) % 3) * 40, amplitude: 0.14 });
       }
     },
     0.025,

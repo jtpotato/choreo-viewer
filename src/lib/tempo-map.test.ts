@@ -265,31 +265,31 @@ describe("snapToBar", () => {
   const barTimes = [0, 2, 6];
 
   test("snaps to the nearest mapped bar across a tempo change", () => {
-    expect(snapToBar(0, 120, 0, barTimes, 4)).toBe(0);
-    expect(snapToBar(0.9, 120, 0, barTimes, 4)).toBe(0);
-    expect(snapToBar(1, 120, 0, barTimes, 4)).toBe(0);
-    expect(snapToBar(1.1, 120, 0, barTimes, 4)).toBe(2);
-    expect(snapToBar(3.9, 120, 0, barTimes, 4)).toBe(2);
-    expect(snapToBar(4, 120, 0, barTimes, 4)).toBe(2);
-    expect(snapToBar(4.1, 120, 0, barTimes, 4)).toBe(6);
-    expect(snapToBar(100, 120, 0, barTimes, 4)).toBe(6);
-    expect(snapToBar(-5, 120, 0, barTimes, 4)).toBe(0);
+    expect(snapToBar(0, 120, 0, { barTimes: barTimes, meter: 4 })).toBe(0);
+    expect(snapToBar(0.9, 120, 0, { barTimes: barTimes, meter: 4 })).toBe(0);
+    expect(snapToBar(1, 120, 0, { barTimes: barTimes, meter: 4 })).toBe(0);
+    expect(snapToBar(1.1, 120, 0, { barTimes: barTimes, meter: 4 })).toBe(2);
+    expect(snapToBar(3.9, 120, 0, { barTimes: barTimes, meter: 4 })).toBe(2);
+    expect(snapToBar(4, 120, 0, { barTimes: barTimes, meter: 4 })).toBe(2);
+    expect(snapToBar(4.1, 120, 0, { barTimes: barTimes, meter: 4 })).toBe(6);
+    expect(snapToBar(100, 120, 0, { barTimes: barTimes, meter: 4 })).toBe(6);
+    expect(snapToBar(-5, 120, 0, { barTimes: barTimes, meter: 4 })).toBe(0);
   });
 
   test("falls back to uniform bar snapping without barTimes", () => {
-    expect(snapToBar(1.1, 120, 0, [], 4)).toBe(2);
-    expect(snapToBar(0.9, 120, 0, [], 4)).toBe(0);
-    expect(snapToBar(2.9, 120, 0, [], 4)).toBe(2);
-    expect(snapToBar(3.1, 120, 0, [], 4)).toBe(4);
-    expect(snapToBar(0.6, 120, 0.5, [], 4)).toBe(0.5);
-    expect(snapToBar(2.6, 120, 0.5, [], 4)).toBe(2.5);
-    expect(snapToBar(3.6, 120, 0.5, [], 4)).toBe(4.5);
-    expect(snapToBar(-5, 120, 0, [], 4)).toBe(0);
+    expect(snapToBar(1.1, 120, 0, { barTimes: [], meter: 4 })).toBe(2);
+    expect(snapToBar(0.9, 120, 0, { barTimes: [], meter: 4 })).toBe(0);
+    expect(snapToBar(2.9, 120, 0, { barTimes: [], meter: 4 })).toBe(2);
+    expect(snapToBar(3.1, 120, 0, { barTimes: [], meter: 4 })).toBe(4);
+    expect(snapToBar(0.6, 120, 0.5, { barTimes: [], meter: 4 })).toBe(0.5);
+    expect(snapToBar(2.6, 120, 0.5, { barTimes: [], meter: 4 })).toBe(2.5);
+    expect(snapToBar(3.6, 120, 0.5, { barTimes: [], meter: 4 })).toBe(4.5);
+    expect(snapToBar(-5, 120, 0, { barTimes: [], meter: 4 })).toBe(0);
   });
 
   test("clamps to zero when bpm is missing", () => {
-    expect(snapToBar(-3, null, 0, [], 4)).toBe(0);
-    expect(snapToBar(3, null, 0, [], 4)).toBe(3);
+    expect(snapToBar(-3, null, 0, { barTimes: [], meter: 4 })).toBe(0);
+    expect(snapToBar(3, null, 0, { barTimes: [], meter: 4 })).toBe(3);
   });
 });
 

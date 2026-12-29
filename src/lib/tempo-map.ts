@@ -60,6 +60,32 @@ export function removeTempoAt(map: TempoSegment[], index: number): TempoSegment[
   return normalizeTempoMap(segments.filter((_, current) => current !== index));
 }
 
+interface SegmentBeatRun {
+  segment: TempoSegment;
+  nextStart: number;
+  duration: number;
+  isFirst: boolean;
+  beatOffset: number;
+}
+
+function isDuplicateOrEarlier(beatTimes: number[], rounded: number): boolean {
+  return beatTimes.length > 0 && rounded <= (beatTimes[beatTimes.length - 1] ?? -Infinity);
+}
+
+function appendSegmentBeats(beatTimes: number[], run: SegmentBeatRun): void {
+  const interval = 60 / run.segment.bpm;
+  const start = run.isFirst ? Math.max(0, run.beatOffset) : run.segment.startTime;
+  const limit = Math.min(run.nextStart, run.duration);
+  const inclusive = run.nextStart > run.duration;
+  if (start > limit || (start === limit && !inclusive)) return;
+  for (let time = start; inclusive ? time <= limit : time < limit; time += interval) {
+    const rounded = Math.round(time * 1000) / 1000;
+    if (!inclusive && rounded >= run.nextStart) break;
+    if (isDuplicateOrEarlier(beatTimes, rounded)) continue;
+    beatTimes.push(rounded);
+  }
+}
+
 export function buildBeatTimes(map: TempoSegment[], duration: number, beatOffset: number): number[] {
   if (!Number.isFinite(duration) || duration < 0) return [];
   const segments = normalizeTempoMap(map);
@@ -69,18 +95,13 @@ export function buildBeatTimes(map: TempoSegment[], duration: number, beatOffset
     const segment = segments[index]!;
     if (segment.startTime > duration) break;
     const next = segments[index + 1];
-    const nextStart = next ? next.startTime : Infinity;
-    const interval = 60 / segment.bpm;
-    const start = index === 0 ? Math.max(0, beatOffset) : segment.startTime;
-    const limit = Math.min(nextStart, duration);
-    const inclusive = nextStart > duration;
-    if (start > limit || (start === limit && !inclusive)) continue;
-    for (let time = start; inclusive ? time <= limit : time < limit; time += interval) {
-      const rounded = Math.round(time * 1000) / 1000;
-      if (!inclusive && rounded >= nextStart) break;
-      if (beatTimes.length > 0 && rounded <= (beatTimes[beatTimes.length - 1] ?? -Infinity)) continue;
-      beatTimes.push(rounded);
-    }
+    appendSegmentBeats(beatTimes, {
+      segment,
+      nextStart: next ? next.startTime : Infinity,
+      duration,
+      isFirst: index === 0,
+      beatOffset,
+    });
   }
   return beatTimes;
 }
@@ -89,9 +110,14 @@ export function getBarTimes(beatTimes: number[], meter: Meter): number[] {
   return beatTimes.filter((_, index) => index % meter === 0);
 }
 
-export function snapToBar(time: number, bpm: number | null, offset: number, barTimes: number[], meter: Meter): number {
-  if (barTimes.length > 0) return closestValue(barTimes, time) ?? Math.max(0, time);
-  const barDuration = bpm ? 60 / bpm * meter : 0;
+export function snapToBar(
+  time: number,
+  bpm: number | null,
+  offset: number,
+  grid: { barTimes: number[]; meter: Meter },
+): number {
+  if (grid.barTimes.length > 0) return closestValue(grid.barTimes, time) ?? Math.max(0, time);
+  const barDuration = bpm ? (60 / bpm) * grid.meter : 0;
   if (!barDuration) return Math.max(0, time);
   return Math.max(0, offset + Math.round((time - offset) / barDuration) * barDuration);
 }

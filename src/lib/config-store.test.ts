@@ -100,7 +100,7 @@ describe("loadConfig", () => {
     const base = { meter: 4, bpm: null, beatOffset: 0, loopStart: null, loopEnd: null };
     for (const field of ["bpm", "beatOffset", "loopStart", "loopEnd"]) {
       const storage = new MemoryStorage();
-      storage.items.set("key", JSON.stringify({ ...base, [field]: 1e999 }));
+      storage.items.set("key", JSON.stringify({ ...base, [field]: Number.POSITIVE_INFINITY }));
       expect(loadConfig("key", undefined, storage)).toEqual(DEFAULT_CONFIG);
     }
   });

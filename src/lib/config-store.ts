@@ -74,7 +74,7 @@ export function saveConfig(key: string, config: PracticeConfig, storage?: Config
   try {
     target.setItem(key, JSON.stringify(config));
   } catch {
-    // Private browsing and full storage can disable persistence; practice still works.
+    return;
   }
 }
 
@@ -82,17 +82,37 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isMeter(value: unknown): boolean {
+  return value === 3 || value === 4;
+}
+
+function isPositiveBpmOrNull(value: unknown): boolean {
+  return value === null || (isFiniteNumber(value) && value > 0);
+}
+
+function isOptionalArray(value: unknown): boolean {
+  return value === undefined || Array.isArray(value);
+}
+
+function isOptionalBoolean(value: unknown): boolean {
+  return value === undefined || typeof value === "boolean";
+}
+
+function isNullableFiniteNumber(value: unknown): boolean {
+  return value === null || isFiniteNumber(value);
+}
+
 function isPracticeConfig(value: unknown): value is PracticeConfig {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const config = value as Partial<PracticeConfig>;
-  return (config.meter === 3 || config.meter === 4)
-    && (config.bpm === null || (isFiniteNumber(config.bpm) && config.bpm > 0))
+  return isMeter(config.meter)
+    && isPositiveBpmOrNull(config.bpm)
     && isFiniteNumber(config.beatOffset)
-    && (config.beatTimes === undefined || Array.isArray(config.beatTimes))
-    && (config.barTimes === undefined || Array.isArray(config.barTimes))
-    && (config.tempoMap === undefined || Array.isArray(config.tempoMap))
-    && (config.mirrored === undefined || typeof config.mirrored === "boolean")
-    && (config.loopStart === null || isFiniteNumber(config.loopStart))
-    && (config.loopEnd === null || isFiniteNumber(config.loopEnd))
-    && (config.savedLoops === undefined || Array.isArray(config.savedLoops));
+    && isOptionalArray(config.beatTimes)
+    && isOptionalArray(config.barTimes)
+    && isOptionalArray(config.tempoMap)
+    && isOptionalBoolean(config.mirrored)
+    && isNullableFiniteNumber(config.loopStart)
+    && isNullableFiniteNumber(config.loopEnd)
+    && isOptionalArray(config.savedLoops);
 }

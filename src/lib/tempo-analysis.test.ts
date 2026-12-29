@@ -286,7 +286,7 @@ describe("estimateTempoInRange", () => {
     const { envelope } = analyzeTrack(20, (buffer, random) => {
       for (let t = 0.25; t < 20; t += 0.5) addKick(buffer, t, 0.8, random);
     });
-    const estimate = estimateTempoInRange(envelope.values, envelope.frameRate, 0, 20);
+    const estimate = estimateTempoInRange(envelope.values, envelope.frameRate, { startSeconds: 0, endSeconds: 20 });
     expect(estimate).not.toBeNull();
     expect(Math.abs((estimate?.bpm ?? 0) - 120)).toBeLessThanOrEqual(1);
     expect(Math.abs((estimate?.phaseSeconds ?? 0) - 0.25)).toBeLessThan(0.05);

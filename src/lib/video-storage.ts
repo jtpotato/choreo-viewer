@@ -100,7 +100,7 @@ export async function listOfflineVideoNames(): Promise<Set<string>> {
     };
     for await (const name of iterable.keys()) names.add(name);
   } catch {
-    // A missing or unreadable directory means nothing is stored offline yet.
+    return names;
   }
   return names;
 }
@@ -160,7 +160,7 @@ export async function removeOfflineVideo(id: string, name: string): Promise<void
     const directory = await videoDirectory(false);
     await directory.removeEntry(offlineFileName(id, name));
   } catch {
-    // Missing entries are already removed.
+    return;
   }
 }
 
@@ -168,7 +168,7 @@ export async function requestPersistentStorage(): Promise<void> {
   try {
     await navigator.storage?.persist?.();
   } catch {
-    // Best-effort only; eviction policy stays with the browser.
+    return;
   }
 }
 
