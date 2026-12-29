@@ -349,14 +349,18 @@ export function parseLyrics(syncedLyrics: string | null, plainLyrics: string | n
   return { timed, sections, lineCount };
 }
 
-export function findActiveLyric(sections: LyricSection[], time: number): ActiveLyric | null {
+export function offsetLyricTime(time: number, offset: number): number {
+  return Math.max(0, time + offset);
+}
+
+export function findActiveLyric(sections: LyricSection[], time: number, offset = 0): ActiveLyric | null {
   let active: ActiveLyric | null = null;
   for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex += 1) {
     const lines = sections[sectionIndex].lines;
     for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
       const lineTime = lines[lineIndex].time;
       if (lineTime === null) continue;
-      if (lineTime <= time + 0.05) active = { sectionIndex, lineIndex, text: lines[lineIndex].text };
+      if (lineTime + offset <= time + 0.05) active = { sectionIndex, lineIndex, text: lines[lineIndex].text };
     }
   }
   return active;

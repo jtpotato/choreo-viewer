@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, type RefObject } from "react";
 import { formatTime } from "@/lib/format-time";
-import { findActiveLyric } from "@/lib/lyrics";
+import { findActiveLyric, offsetLyricTime } from "@/lib/lyrics";
 import type { ActiveLyric, LyricSection, ParsedLyrics, SongCandidate } from "@/lib/lyrics-types";
 import { LyricsIcon } from "./choreo-icons";
 import type { LyricsStatus } from "./use-choreo-lyrics";
@@ -13,6 +13,7 @@ interface LyricsPanelProps {
   status: LyricsStatus;
   message: string;
   currentTime: number;
+  offset: number;
   hasVideo: boolean;
   onQueryChange: (value: string) => void;
   onIdentify: () => void;
@@ -88,11 +89,12 @@ function MatchedSong(props: MatchedSongProps) {
 interface SectionChipsProps {
   sections: LyricSection[];
   activeSectionIndex: number;
+  offset: number;
   onSeek: (time: number) => void;
 }
 
 function SectionChips(props: SectionChipsProps) {
-  const { sections, activeSectionIndex, onSeek } = props;
+  const { sections, activeSectionIndex, offset, onSeek } = props;
   return <div className="lyrics-sections" role="group" aria-label="Song sections">
     {sections.map((section, index) => {
       const active = index === activeSectionIndex;
@@ -103,7 +105,7 @@ function SectionChips(props: SectionChipsProps) {
         aria-pressed={active}
         disabled={startTime === null}
         onClick={() => {
-          if (startTime !== null) onSeek(startTime);
+          if (startTime !== null) onSeek(offsetLyricTime(startTime, offset));
         }}
       >{section.name}</button>;
     })}
@@ -113,13 +115,14 @@ function SectionChips(props: SectionChipsProps) {
 interface LyricsListProps {
   lyrics: ParsedLyrics;
   active: ActiveLyric | null;
+  offset: number;
   listRef: RefObject<HTMLDivElement | null>;
   activeRef: RefObject<HTMLButtonElement | null>;
   onSeek: (time: number) => void;
 }
 
 function LyricsList(props: LyricsListProps) {
-  const { lyrics, active, listRef, activeRef, onSeek } = props;
+  const { lyrics, active, offset, listRef, activeRef, onSeek } = props;
   return <div className="lyrics-list" ref={listRef}>
     {lyrics.sections.map((section, sectionIndex) => <div className="lyrics-section" key={`${section.name}-${sectionIndex}`}>
       <h3 className="lyrics-section-heading">{section.name}</h3>
@@ -128,15 +131,15 @@ function LyricsList(props: LyricsListProps) {
         if (line.time === null) {
           return <p className="lyric-line plain" key={lineIndex}>{line.text}</p>;
         }
-        const time = line.time;
+        const shiftedTime = offsetLyricTime(line.time, offset);
         return <button
           key={lineIndex}
           ref={isActive ? activeRef : undefined}
           className={`lyric-line ${isActive ? "active" : ""}`}
           aria-current={isActive ? "true" : undefined}
-          onClick={() => onSeek(time)}
+          onClick={() => onSeek(shiftedTime)}
         >
-          <span className="lyric-time">{formatTime(time)}</span>
+          <span className="lyric-time">{formatTime(shiftedTime)}</span>
           <span className="lyric-text">{line.text}</span>
         </button>;
       })}
@@ -147,22 +150,24 @@ function LyricsList(props: LyricsListProps) {
 interface LyricsBodyProps {
   lyrics: ParsedLyrics;
   active: ActiveLyric | null;
+  offset: number;
   listRef: RefObject<HTMLDivElement | null>;
   activeRef: RefObject<HTMLButtonElement | null>;
   onSeek: (time: number) => void;
 }
 
 function LyricsBody(props: LyricsBodyProps) {
-  const { lyrics, active, listRef, activeRef, onSeek } = props;
+  const { lyrics, active, offset, listRef, activeRef, onSeek } = props;
   if (lyrics.lineCount === 0) return null;
   return <>
     {!lyrics.timed && <p className="lyrics-status">Timed lyrics aren't available — showing plain lyrics.</p>}
     <SectionChips
       sections={lyrics.sections}
       activeSectionIndex={active ? active.sectionIndex : -1}
+      offset={offset}
       onSeek={onSeek}
     />
-    <LyricsList lyrics={lyrics} active={active} listRef={listRef} activeRef={activeRef} onSeek={onSeek} />
+    <LyricsList lyrics={lyrics} active={active} offset={offset} listRef={listRef} activeRef={activeRef} onSeek={onSeek} />
   </>;
 }
 
@@ -192,9 +197,9 @@ function LyricsHint(props: LyricsHintProps) {
   </p>;
 }
 
-function activeLyricFor(lyrics: ParsedLyrics | null, currentTime: number): ActiveLyric | null {
+function activeLyricFor(lyrics: ParsedLyrics | null, currentTime: number, offset: number): ActiveLyric | null {
   if (!lyrics || !lyrics.timed) return null;
-  return findActiveLyric(lyrics.sections, currentTime);
+  return findActiveLyric(lyrics.sections, currentTime, offset);
 }
 
 function sectionLabel(lyrics: ParsedLyrics | null, active: ActiveLyric | null, currentTime: number): string {
@@ -206,12 +211,12 @@ function sectionLabel(lyrics: ParsedLyrics | null, active: ActiveLyric | null, c
 }
 
 export function LyricsPanel(props: LyricsPanelProps) {
-  const { song, lyrics, query, results, status, message, currentTime, hasVideo, onQueryChange, onIdentify, onSelect, onClear, onSeek } = props;
-  const active = useMemo(() => activeLyricFor(lyrics, currentTime), [currentTime, lyrics]);
+  const { song, lyrics, query, results, status, message, currentTime, offset, hasVideo, onQueryChange, onIdentify, onSelect, onClear, onSeek } = props;
+  const active = useMemo(() => activeLyricFor(lyrics, currentTime, offset), [currentTime, lyrics, offset]);
   const listRef = useRef<HTMLDivElement>(null);
   const activeRef = useRef<HTMLButtonElement>(null);
   const activeKey = active ? `${active.sectionIndex}:${active.lineIndex}` : "";
-  const currentSection = sectionLabel(lyrics, active, currentTime);
+  const currentSection = sectionLabel(lyrics, active, currentTime - offset);
 
   useEffect(() => {
     const container = listRef.current;
@@ -240,7 +245,7 @@ export function LyricsPanel(props: LyricsPanelProps) {
     />
     <LyricsStatusLine status={status} message={message} />
     {song && <MatchedSong song={song} results={results} onSelect={onSelect} onClear={onClear} />}
-    {song && lyrics && <LyricsBody lyrics={lyrics} active={active} listRef={listRef} activeRef={activeRef} onSeek={onSeek} />}
+    {song && lyrics && <LyricsBody lyrics={lyrics} active={active} offset={offset} listRef={listRef} activeRef={activeRef} onSeek={onSeek} />}
     <LyricsHint song={song} lyrics={lyrics} status={status} hasVideo={hasVideo} />
   </section>;
 }

@@ -38,7 +38,7 @@ Tempo detection analyzes a silent copy of the selected video. Playback always us
 
 ## Song identification and lyrics
 
-Open a video, then use the Lyrics panel to identify its song. The app derives a search query from the video filename, stripping choreography, audio, and video noise words, and searches LRCLIB from the browser. Edit the query or choose a different match if the filename is unclear. The chosen match and lyrics are saved in `localStorage` for that video. Timed lyrics highlight the current line as the video plays, clicking a line seeks to it, and section names come from LRC markers or are inferred from repeated lines when markers are absent, with time-gap splitting as a fallback. Plain lyrics are shown when timed lyrics are unavailable. The panel contacts `lrclib.net` only when you press Identify.
+Open a video, then use the Lyrics panel to identify its song. The app derives a search query from the video filename, stripping choreography, audio, and video noise words, and searches LRCLIB from the browser. Edit the query or choose a different match if the filename is unclear. The chosen match and lyrics are saved in `localStorage` for that video. Timed lyrics follow the beat offset, highlight the current line as the video plays, and seek to the offset line time when clicked. Section names come from LRC markers or are inferred from repeated lines when markers are absent, with time-gap splitting as a fallback. Plain lyrics are shown when timed lyrics are unavailable. The panel contacts `lrclib.net` only when you press Identify.
 
 ## iPad home screen
 

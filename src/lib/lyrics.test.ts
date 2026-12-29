@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { findActiveLyric, normalizeSectionName, parseLyrics } from "./lyrics";
+import { findActiveLyric, normalizeSectionName, offsetLyricTime, parseLyrics } from "./lyrics";
 import type { ParsedLyrics } from "./lyrics-types";
 
 function sectionNames(parsed: ParsedLyrics): string[] {
@@ -210,5 +210,18 @@ describe("findActiveLyric", () => {
   test("returns null for plain lyrics", () => {
     const plain = parseLyrics(null, "Line one\nLine two");
     expect(findActiveLyric(plain.sections, 10)).toBeNull();
+  });
+
+  test("shifts active lines by the beat offset", () => {
+    expect(findActiveLyric(parsed.sections, 12.5, 1)).toEqual({ sectionIndex: 0, lineIndex: 0, text: "La la" });
+    expect(findActiveLyric(parsed.sections, 13.1, 1)).toEqual({ sectionIndex: 1, lineIndex: 0, text: "First verse line" });
+  });
+});
+
+describe("offsetLyricTime", () => {
+  test("shifts lyric times and clamps at zero", () => {
+    expect(offsetLyricTime(12, 1)).toBe(13);
+    expect(offsetLyricTime(3.5, 0)).toBe(3.5);
+    expect(offsetLyricTime(0.5, -1)).toBe(0);
   });
 });

@@ -161,6 +161,7 @@ function ToolsColumn({ controller }: ChoreoViewProps) {
       status={lyrics.status}
       message={lyrics.message}
       currentTime={playback.currentTime}
+      offset={practice.config.beatOffset}
       hasVideo={Boolean(videoUrl)}
       onQueryChange={lyrics.setQuery}
       onIdentify={() => void lyrics.identify()}
