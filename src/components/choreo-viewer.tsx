@@ -660,8 +660,8 @@ export function ChoreoViewer() {
         beatOffset: offset,
       }));
       setAnalysisMessage(map.length > 1
-        ? `Detected ${primaryBpm} BPM · ${map.length} tempo changes`
-        : `Detected ${primaryBpm} BPM`);
+        ? `Detected ${formatBpm(primaryBpm)} BPM · ${map.length} tempo changes`
+        : `Detected ${formatBpm(primaryBpm)} BPM`);
     } catch {
       if (controller.signal.aborted) return;
       setAnalysisMessage("Audio analysis failed.");
@@ -955,7 +955,7 @@ export function ChoreoViewer() {
             </div>
             <div className="tempo-now-row">
               <span>NOW · {formatTime(currentTime)}</span>
-              <strong>{currentBpm ? `${currentBpm} BPM` : "—"}</strong>
+              <strong>{currentBpm ? `${formatBpm(currentBpm)} BPM` : "—"}</strong>
             </div>
             {analysisMessage && <p className="analysis-status" role="status">{analysisMessage}</p>}
             {config.bpm && <div className="offset-row">
@@ -1154,6 +1154,11 @@ function parseTempoBpm(value: string): number | null {
   return Math.max(30, Math.min(300, Math.round(parsed)));
 }
 
+function formatBpm(bpm: number): string {
+  const rounded = Math.round(bpm * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
 function TempoChanges({ segments, currentTime, currentBpm, disabled, onAdd, onEdit, onDelete }: TempoChangesProps) {
   const [adding, setAdding] = useState(false);
   const [addBpmInput, setAddBpmInput] = useState("");
@@ -1169,7 +1174,7 @@ function TempoChanges({ segments, currentTime, currentBpm, disabled, onAdd, onEd
   const beginAdd = () => {
     setEditingIndex(null);
     setConfirmDeleteIndex(null);
-    setAddBpmInput(currentBpm ? String(currentBpm) : "");
+    setAddBpmInput(currentBpm ? formatBpm(currentBpm) : "");
     setAdding(true);
   };
 
@@ -1185,7 +1190,7 @@ function TempoChanges({ segments, currentTime, currentBpm, disabled, onAdd, onEd
     setAdding(false);
     setConfirmDeleteIndex(null);
     setEditingIndex(index);
-    setEditBpmInput(String(bpm));
+    setEditBpmInput(String(Math.round(bpm)));
   };
 
   const submitEdit = (index: number) => {
@@ -1245,7 +1250,7 @@ function TempoChanges({ segments, currentTime, currentBpm, disabled, onAdd, onEd
         </div> : <>
           <div className="tempo-segment-info">
             <span className="tempo-segment-time">{formatPreciseTime(segment.startTime)}</span>
-            <strong className="tempo-segment-bpm">{segment.bpm} BPM</strong>
+            <strong className="tempo-segment-bpm">{formatBpm(segment.bpm)} BPM</strong>
           </div>
           {index > 0 && <button className="tempo-segment-edit-button" aria-label={`Edit tempo from ${formatPreciseTime(segment.startTime)}`} onClick={() => beginEdit(index, segment.bpm)}>Edit</button>}
           {index > 0 && <button
