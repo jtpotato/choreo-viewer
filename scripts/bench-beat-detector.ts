@@ -1,4 +1,5 @@
 import { estimateTempo } from "../src/lib/beat-detector";
+import { analyzeEnvelope, computeOnsetEnvelope } from "../src/lib/tempo-analysis";
 
 const BASE_INTERVAL = 0.05;
 const WINDOW_SECONDS = 9;
@@ -95,3 +96,30 @@ measure("typed ring buffer push (2000 frames)", 200, () => {
   }
   return count;
 });
+
+console.log("tempo-analysis smoke (full-song engine):");
+{
+  const sampleRate = 11025;
+  const duration = 20;
+  const samples = new Float32Array(sampleRate * duration);
+  for (let beat = 0; beat < duration / 0.5; beat += 1) {
+    const start = Math.round((0.25 + beat * 0.5) * sampleRate);
+    const length = Math.round(0.12 * sampleRate);
+    for (let i = 0; i < length; i += 1) {
+      const index = start + i;
+      if (index >= samples.length) continue;
+      const x = i / sampleRate;
+      samples[index] = (samples[index] ?? 0) + 0.8 * Math.exp(-x * 28) * Math.sin(2 * Math.PI * (55 + 90 * Math.exp(-x * 40)) * x);
+    }
+  }
+  const started = performance.now();
+  const envelope = computeOnsetEnvelope(samples, sampleRate, duration);
+  const envelopeMs = performance.now() - started;
+  const analysisStarted = performance.now();
+  const analysis = analyzeEnvelope(envelope, duration);
+  const analysisMs = performance.now() - analysisStarted;
+  const bpm = analysis?.segments[0]?.bpm ?? null;
+  const ok = analysis !== null && analysis.segments.length === 1 && Math.abs((bpm ?? 0) - 120) <= 1;
+  console.log(`  120 bpm 20 s → ${bpm?.toFixed(2) ?? "null"} bpm, beats=${analysis?.beatTimes.length ?? 0}  ${ok ? "ok" : "MISMATCH"}  (envelope ${envelopeMs.toFixed(1)} ms, analyze ${analysisMs.toFixed(1)} ms)`);
+  if (!ok) process.exitCode = 1;
+}

@@ -1,3 +1,16 @@
+export type {
+  TempoAnalysis,
+  TempoAnalysisCallbacks,
+  TempoSegment,
+  TempoSource,
+} from "./tempo-analysis";
+export {
+  analyzeTempo,
+  analyzeTempoStreaming,
+  analyzeEnvelope,
+  computeOnsetEnvelope,
+} from "./tempo-analysis";
+
 export interface BeatDetectorCallbacks {
   onGrid: (bpm: number, beatTimes: number[], firstSignalAt: number | null) => void;
   onProgress: (seconds: number) => void;
@@ -35,10 +48,9 @@ const correlations = new Float64Array(MAX_FRAMES + 1);
 const centered = new Float64Array(MAX_FRAMES);
 
 /**
- * Analyzes a silent copy of the selected video; the visible player's audio graph is untouched.
- * The AudioContext, analyser, hidden video element and media source are built once and reused
- * across runs; only the source URL changes. Frames live in fixed typed-array ring buffers so
- * the sampling loop allocates nothing per sample.
+ * Legacy streaming detector kept for the current viewer until it switches to analyzeTempo.
+ * It only listens to a 9 s window of live playback and stops at the first estimate.
+ * @deprecated Use analyzeTempo from tempo-analysis.ts for full-song analysis and tempo changes.
  */
 export class BeatDetector {
   private context: AudioContext | null = null;
