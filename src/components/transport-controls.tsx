@@ -31,7 +31,6 @@ export const TransportControls = memo(function TransportControls(props: Transpor
         <button className="skip-button" aria-label="Fullscreen video" onClick={onFullscreen}><FullscreenIcon /></button>
         {showPip && <button className="skip-button" aria-label="Picture in Picture" onClick={onPip}><PipIcon /></button>}
       </div>
-      <div className="counts-hint">{bpm ? <><span className="count-dot" />{meter * 2} counts <span>·</span> 2 bars</> : "DETECT BEAT TO COUNT"}</div>
     </div>
   </div>;
 });

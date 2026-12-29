@@ -74,7 +74,7 @@ input[type="range"]::-moz-range-track { height: 2px; background: #3b3d3e; }
 input[type="range"]::-moz-range-progress { height: 2px; background: #c8cac4; }
 input[type="range"]::-webkit-slider-thumb { appearance: none; -webkit-appearance: none; width: 10px; height: 10px; margin-top: -4px; border: 1px solid #0e0f10; border-radius: 50%; background: #d5d6d1; }
 input[type="range"]::-moz-range-thumb { width: 8px; height: 8px; border: 1px solid #0e0f10; border-radius: 50%; background: #d5d6d1; }
-.control-row { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 18px; padding-top: 11px; }
+.control-row { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 18px; padding-top: 11px; }
 .speed-controls { display: flex; align-items: center; gap: 2px; }
 .control-label { margin-right: 7px; color: #8f9192; font: 11px var(--mono); letter-spacing: .1em; }
 .speed-controls > button { padding: 6px 7px; color: #929494; background: transparent; border: 0; border-radius: 3px; font: 12px var(--mono); cursor: pointer; }
@@ -93,9 +93,6 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 8px; border: 1px sol
 .skip-button svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.5; }
 .skip-button svg path:first-child { fill: currentColor; stroke: none; }
 .skip-button .reverse-icon { transform: scaleX(-1); }
-.counts-hint { color: #8f9192; font: 11px var(--mono); white-space: nowrap; }
-.counts-hint > span:not(.count-dot) { margin: 0 4px; color: #6b6d6e; }
-.count-dot { display: inline-block; width: 5px; height: 5px; margin-right: 5px; border-radius: 50%; background: #c7c9c2; }
 
 .tools-column { display: block; }
 .panel { min-width: 0; padding: 13px 14px; background: var(--surface); border: 1px solid #292b2c; border-radius: 4px; }
@@ -254,7 +251,6 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 8px; border: 1px sol
   .control-row { grid-template-columns: 1fr auto; gap: 7px; padding-top: 7px; }
   .speed-controls { grid-column: 1; grid-row: 1; }
   .center-controls { grid-column: 2; grid-row: 1; gap: 9px; }
-  .counts-hint { display: none; }
   .custom-speed input { width: 42px; }
   .tools-column { display: block; }
   .panel { padding: 11px 12px; }
