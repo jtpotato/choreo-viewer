@@ -254,9 +254,10 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 8px; border: 1px sol
   .center-controls { grid-column: 1; grid-row: 1; gap: 6px; }
   .tools-column { display: block; }
   .panel { padding: 11px 12px; }
-  .loop-controls { grid-template-columns: minmax(0, 1fr); gap: 6px; }
-  .bar-select-row, .loop-actions, .loop-footer { grid-column: 1 / -1; }
-  .loop-footer { justify-self: stretch; }
+  .loop-controls { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 8px; }
+  .bar-select-row { grid-column: 1; grid-row: 1; }
+  .loop-footer { grid-column: 2; grid-row: 1; justify-self: end; align-self: center; }
+  .loop-actions { grid-column: 1 / -1; grid-row: 2; }
 }
 @media (max-width: 380px) {
   .control-label { display: none; }
@@ -361,16 +362,24 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 8px; border: 1px sol
   .saved-sections ol { max-height: 92px; overflow-y: auto; overscroll-behavior: contain; margin-top: 5px; }
   .saved-sections-heading button { padding: 4px 8px; }
   .tools-column { display: flex; flex-direction: column; align-items: stretch; gap: 10px; position: static; height: auto; min-width: 0; min-height: 0; overflow: hidden; }
-  .beat-panel { flex: 0 1 auto; min-height: 0; max-height: 48%; overflow-y: auto; overscroll-behavior: contain; padding: 10px 12px; }
-  .tempo-now-row { margin-top: 6px; padding-top: 6px; }
-  .tempo-tuning-row { margin-top: 6px; padding-top: 6px; gap: 4px 8px; }
-  .tempo-changes { margin-top: 6px; padding-top: 6px; }
-  .lyrics-panel { flex: 1 1 0; min-height: 0; max-width: none; margin-top: 0; padding: 9px 11px; display: flex; flex-direction: column; overflow: hidden; }
+  .beat-panel { flex: 0 1 auto; min-height: 0; max-height: 50%; overflow-y: auto; overscroll-behavior: contain; padding: 4px 10px; }
+  .tempo-now-row { margin-top: 3px; padding-top: 3px; line-height: 1.2; }
+  .tempo-tuning-row { margin-top: 3px; padding-top: 3px; gap: 4px 8px; }
+  .tempo-changes { margin-top: 3px; padding-top: 3px; }
+  .tempo-changes ol { margin-top: 3px; }
+  .lyrics-panel { flex: 1 1 0; min-height: 0; max-width: none; margin-top: 0; padding: 4px 10px; display: flex; flex-direction: column; overflow: hidden; }
   .lyrics-heading, .lyrics-identify, .lyrics-status, .lyrics-empty, .lyrics-song, .lyrics-sections { flex: none; }
-  .lyrics-heading { margin-bottom: 6px; }
-  .lyrics-song { margin-top: 6px; padding: 5px 7px; }
-  .lyrics-sections { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin-top: 6px; padding-top: 6px; }
+  .lyrics-heading { margin-bottom: 0; }
+  .lyrics-heading .panel-icon { display: none; }
+  .lyrics-status { margin: 4px 0 0; }
+  .lyrics-song { position: relative; align-items: center; min-height: 44px; margin-top: 2px; padding: 3px 46px 3px 6px; gap: 0 8px; }
+  .lyrics-song-main { flex-direction: row; align-items: baseline; gap: 6px; }
+  .lyrics-song-main strong, .lyrics-song-main span { min-width: 0; }
+  .lyrics-clear { position: absolute; top: 50%; right: 0; transform: translateY(-50%); }
+  .lyrics-song-meta { display: none; }
+  .lyrics-sections { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin-top: 2px; padding-top: 2px; }
   .lyrics-sections::-webkit-scrollbar { display: none; }
+  .lyrics-section-heading { padding: 4px 6px 3px; }
   .lyrics-list { flex: 1 1 0; min-height: 0; max-height: none; overflow-y: auto; overscroll-behavior: contain; }
-  .lyrics-empty { margin: 6px 0 0; }
+  .lyrics-empty { margin: 4px 0 0; }
 }
