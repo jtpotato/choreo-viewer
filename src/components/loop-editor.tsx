@@ -100,6 +100,8 @@ export function LoopEditor(props: LoopEditorProps) {
     const stride = Math.max(1, Math.ceil(barTimes.length / MAX_TICK_COUNT));
     return barTimes.filter((_, index) => index % stride === 0);
   }, [config.barTimes]);
+  const seekValue = Math.min(Math.max(currentTime, 0), duration || 1);
+  const progress = duration > 0 ? (seekValue / duration) * 100 : 0;
   const scrubbingRef = useRef<number | null>(null);
   const commitScrub = () => {
     if (scrubbingRef.current === null) return;
@@ -113,6 +115,7 @@ export function LoopEditor(props: LoopEditorProps) {
         <div className="track-line" />
         <div className="track-ticks">{ticks.map((time, index) => <i key={index} style={{ left: `${duration ? (time / duration) * 100 : 0}%` }} />)}</div>
         {loopStart !== null && loopEnd !== null && duration > 0 && <div className="loop-region" style={{ left: `${(loopStart / duration) * 100}%`, width: `${((loopEnd - loopStart) / duration) * 100}%` }}><span>A</span><span>B</span></div>}
+        <span className="timeline-playhead" style={{ left: `${progress}%` }} />
       </div>
       <input
         className="timeline-seek"
@@ -122,7 +125,7 @@ export function LoopEditor(props: LoopEditorProps) {
         min="0"
         max={duration || 1}
         step="0.02"
-        value={Math.min(currentTime, duration || 1)}
+        value={seekValue}
         onChange={(event) => {
           const value = Number(event.target.value);
           scrubbingRef.current = value;
