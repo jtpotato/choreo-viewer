@@ -63,6 +63,7 @@ export interface TempoScratch {
   ac: Float32Array;
   scores: Float32Array;
   prefix: Float64Array;
+  centered: Float32Array;
 }
 
 export interface CombStats {
