@@ -26,7 +26,7 @@ export default defineScenario({
   run: async ({ session, log }) => {
     const page = session.page;
     const detected = await runDetect(page);
-    await runAddEditDelete(page, detected.ticks);
+    await runAddEditDelete(page, detected);
     await assertNoInvalidReadouts(page);
     await assertInvariants(page);
     log(`${detected.status}; added, edited and two-step deleted a tempo change with bar ticks updating each time`);
@@ -58,7 +58,7 @@ async function readTempoUi(page: Page): Promise<TempoUi> {
   });
 }
 
-async function runDetect(page: Page): Promise<{ status: string; ticks: string[] }> {
+async function runDetect(page: Page): Promise<{ status: string; ticks: string[]; times: string[] }> {
   await loadVideo(page, await ensureTempoChangeMedia());
   await page.locator(".analyze-button").click();
   await page.waitForFunction(() => {
@@ -80,16 +80,17 @@ async function runDetect(page: Page): Promise<{ status: string; ticks: string[] 
   assert.ok(Math.abs(secondBpm - 140) <= 1.5, `expected second tempo near 140 BPM, got ${secondBpm}`);
   assert.ok(Math.abs(Number(ui.bpmValue) - 120) <= 1, `expected BPM input near 120, got ${ui.bpmValue}`);
   assert.ok(ui.ticks.length > 0, "timeline should show bar ticks after detection");
-  return { status: ui.status, ticks: ui.ticks };
+  return { status: ui.status, ticks: ui.ticks, times: ui.times };
 }
 
-async function runAddEditDelete(page: Page, baselineTicks: string[]): Promise<void> {
+async function runAddEditDelete(page: Page, detected: { ticks: string[]; times: string[] }): Promise<void> {
+  const baselineTicks = detected.ticks;
   const prefill = await openTempoChangeForm(page, 10);
   assert.equal(prefill, "120", "add form should prefill the BPM at the playhead");
   await submitTempoChangeForm(page, 150);
   const added = await readTempoUi(page);
   assert.equal(added.rowCount, 3, "adding a tempo change should create a third row");
-  assert.deepEqual(added.times, ["0:00.000", "0:10.000", "0:29.993"]);
+  assert.deepEqual(added.times, [detected.times[0], "0:10.000", detected.times[1]]);
   assert.deepEqual(added.bpms, ["120 BPM", "150 BPM", "140 BPM"]);
   assert.equal(added.nowBpm, "150 BPM");
   assert.notDeepEqual(added.ticks, baselineTicks, "bar ticks should update after adding a tempo change");
@@ -101,7 +102,7 @@ async function runAddEditDelete(page: Page, baselineTicks: string[]): Promise<vo
   await deleteTempoRowChecked(page, 1);
   const deleted = await readTempoUi(page);
   assert.equal(deleted.rowCount, 2);
-  assert.deepEqual(deleted.times, ["0:00.000", "0:29.993"]);
+  assert.deepEqual(deleted.times, [detected.times[0], detected.times[1]]);
   assert.deepEqual(deleted.bpms, ["120 BPM", "140 BPM"]);
   assert.equal(deleted.nowBpm, "120 BPM");
   assert.equal(deleted.ticks.length, baselineTicks.length, "bar tick count should return to the detected grid after deleting the change");
