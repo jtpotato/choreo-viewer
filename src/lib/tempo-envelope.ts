@@ -35,7 +35,7 @@ interface FallbackContext {
 }
 
 function frameSizeForRate(sampleRate: number): number {
-  const target = sampleRate / 110;
+  const target = sampleRate / 55;
   let size = 32;
   while (size < target) size <<= 1;
   return size;
