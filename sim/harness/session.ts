@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { chromium, type Browser, type BrowserContext, type BrowserContextOptions, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type BrowserContextOptions, type Page, type Request } from "playwright-core";
 import { resolveChromeExecutable } from "./chrome";
 import { trackConsoleErrors } from "./console";
 import { mulberry32 } from "./rng";
@@ -91,7 +91,6 @@ function buildContextOptions(baseUrl: string, viewport: SimViewport, options: St
 }
 
 export async function waitForAppReady(page: Page): Promise<void> {
-  await page.waitForSelector(".app-shell", { state: "attached", timeout: 15000 });
   await page.waitForFunction(() => {
     const shell = document.querySelector(".app-shell");
     if (!shell) return false;
@@ -100,7 +99,7 @@ export async function waitForAppReady(page: Page): Promise<void> {
 }
 
 async function gotoApp(page: Page, baseUrl: string): Promise<void> {
-  await page.goto(`${baseUrl}${APP_PATH}`, { waitUntil: "networkidle", timeout: 30000 });
+  await page.goto(`${baseUrl}${APP_PATH}`, { waitUntil: "domcontentloaded", timeout: 30000 });
   await waitForAppReady(page);
 }
 
@@ -114,9 +113,42 @@ async function resetStorage(page: Page): Promise<void> {
   });
 }
 
+function trackPendingMedia(page: Page): Set<Request> {
+  const pending = new Set<Request>();
+  const settle = (request: Request): void => {
+    pending.delete(request);
+  };
+  page.on("request", (request) => {
+    if (request.url().startsWith("blob:")) pending.add(request);
+  });
+  page.on("requestfinished", settle);
+  page.on("requestfailed", settle);
+  return pending;
+}
+
+async function waitForMediaSettle(page: Page, pending: Set<Request>, timeoutMs = 500): Promise<boolean> {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    if (pending.size > 0) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 5);
+      });
+      continue;
+    }
+    await page.evaluate(() => new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
+    if (pending.size === 0) return true;
+  }
+  return false;
+}
+
+const RELOAD_ATTEMPTS = 4;
+
 function buildSession(parts: SessionParts): SimSession {
   const { runtime, context, page, viewport, consoleErrors, options } = parts;
   const scenario = sanitizeName(options.scenario ?? "default");
+  const pendingMedia = trackPendingMedia(page);
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
@@ -126,8 +158,12 @@ function buildSession(parts: SessionParts): SimSession {
   };
   const reload = async (reloadOptions: { keepStorage?: boolean } = {}): Promise<void> => {
     if (!reloadOptions.keepStorage) await resetStorage(page);
-    await page.reload({ waitUntil: "networkidle", timeout: 30000 });
-    await waitForAppReady(page);
+    for (let attempt = 0; attempt < RELOAD_ATTEMPTS; attempt += 1) {
+      pendingMedia.clear();
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
+      await waitForAppReady(page);
+      if (await waitForMediaSettle(page, pendingMedia)) return;
+    }
   };
   const screenshot = async (name: string): Promise<string> => {
     const dir = path.join(SIM_OUT_DIR, scenario);
@@ -152,6 +188,21 @@ async function openSession(runtime: SharedRuntime, viewport: SimViewport, option
     await context.close().catch(() => undefined);
     throw error;
   }
+}
+
+export async function warmSim(): Promise<void> {
+  await acquireRuntime();
+}
+
+export async function shutdownSim(): Promise<void> {
+  const pending = runtimePromise;
+  runtimePromise = null;
+  if (!pending) return;
+  const runtime = await pending.catch(() => null);
+  if (!runtime) return;
+  runtime.sessions = 0;
+  await runtime.browser.close().catch(() => undefined);
+  runtime.server.stop();
 }
 
 export async function startSim(options: StartOptions = {}): Promise<SimSession> {
