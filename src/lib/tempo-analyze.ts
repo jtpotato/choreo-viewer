@@ -3,10 +3,11 @@ import {
   CHANGE_REL,
   MIN_ANALYSIS_SECONDS,
   MIN_AUTOCORR,
+  MIN_AUTOCORR_Z,
   MIN_BEATS,
   MIN_PROMINENCE,
 } from "./tempo-constants";
-import { createScratch, estimateRangeGenerator } from "./tempo-estimate";
+import { createScratch, estimateRangeGenerator, probeTempoRange, type TempoProbe } from "./tempo-estimate";
 import { driveAsync, driveSync } from "./tempo-scheduler";
 import {
   buildBeatTimes,
@@ -98,40 +99,99 @@ function windowStarts(duration: number, plan: { windowSeconds: number; hopSecond
   return starts;
 }
 
+const PROBE_BEAT_RATIO = 0.6;
+const PROBE_ALTERNATION_MIN = 0.7;
+const PROBE_HALF_BEAT_MIN = 0.7;
+
+interface WindowTempoState {
+  current: TempoProbe | null;
+  referenceBeatMean: number;
+}
+
+function probeMatches(probe: TempoProbe, referenceBeatMean: number, n: number): boolean {
+  if (probe.prominence < MIN_PROMINENCE) return false;
+  if (probe.autocorrPeak < MIN_AUTOCORR) return false;
+  if (probe.autocorrPeak * Math.sqrt(n) < MIN_AUTOCORR_Z) return false;
+  if (probe.beatMean < referenceBeatMean * PROBE_BEAT_RATIO) return false;
+  if (probe.alternation < PROBE_ALTERNATION_MIN) return false;
+  if (probe.halfBeat < PROBE_HALF_BEAT_MIN) return false;
+  return true;
+}
+
+function probeFromEstimate(estimate: TempoEstimate): TempoProbe {
+  return {
+    bpm: estimate.bpm,
+    prominence: estimate.prominence,
+    autocorrPeak: estimate.autocorrPeak,
+    beatMean: estimate.beatMean,
+    alternation: 1,
+    halfBeat: 1,
+    beatCount: estimate.beatCount,
+  };
+}
+
 function* estimateWindows(input: WindowEstimateInput): Generator<void, WindowEstimate[], void> {
   const windows: WindowEstimate[] = [];
+  const state: WindowTempoState = { current: null, referenceBeatMean: 0 };
   for (let index = 0; index < input.starts.length; index += 1) {
     const start = input.starts[index]!;
     const end = Math.min(input.duration, start + input.windowSeconds);
     const startFrame = Math.max(0, Math.floor(start * input.frameRate));
     const endFrame = Math.min(input.values.length, Math.ceil(end * input.frameRate));
-    let estimate: TempoEstimate | null = null;
-    if (endFrame - startFrame >= input.frameRate * 1.5) {
-      estimate = yield* estimateRangeGenerator({
-        values: input.values,
-        frameRate: input.frameRate,
-        startFrame,
-        endFrame,
-        options: { phaseStep: 0.5, topK: 4, refineBpm: false },
-        scratch: input.scratch,
-      });
-    }
-    const valid =
-      !!estimate &&
-      estimate.prominence >= MIN_PROMINENCE &&
-      estimate.autocorrPeak >= MIN_AUTOCORR;
-    windows.push({
-      start,
-      end,
-      center: (start + end) / 2,
-      bpm: estimate?.bpm ?? 0,
-      prominence: estimate?.prominence ?? 0,
-      autocorrPeak: estimate?.autocorrPeak ?? 0,
-      valid,
-    });
+    const window = yield* estimateWindow(input, startFrame, endFrame, state);
+    windows.push({ start, end, center: (start + end) / 2, ...window });
     input.onProgress?.(0.05 + (0.25 * (index + 1)) / Math.max(1, input.starts.length));
+    yield;
   }
   return windows;
+}
+
+function* estimateWindow(
+  input: WindowEstimateInput,
+  startFrame: number,
+  endFrame: number,
+  state: WindowTempoState,
+): Generator<void, Omit<WindowEstimate, "start" | "end" | "center">, void> {
+  if (endFrame - startFrame < input.frameRate * 1.5) {
+    return { bpm: 0, prominence: 0, autocorrPeak: 0, valid: false };
+  }
+  const current = state.current;
+  if (current) {
+    const tested = probeTempoRange({
+      values: input.values,
+      frameRate: input.frameRate,
+      startFrame,
+      endFrame,
+      bpm: current.bpm,
+      scratch: input.scratch,
+    });
+    if (tested && probeMatches(tested, state.referenceBeatMean, endFrame - startFrame)) {
+      state.current = tested;
+      state.referenceBeatMean = Math.max(state.referenceBeatMean, tested.beatMean);
+      return { bpm: tested.bpm, prominence: tested.prominence, autocorrPeak: tested.autocorrPeak, valid: true };
+    }
+  }
+  const estimate = yield* estimateRangeGenerator({
+    values: input.values,
+    frameRate: input.frameRate,
+    startFrame,
+    endFrame,
+    options: { phaseStep: 0.5, topK: 4, refineBpm: false },
+    scratch: input.scratch,
+  });
+  const valid = !!estimate && estimate.prominence >= MIN_PROMINENCE && estimate.autocorrPeak >= MIN_AUTOCORR;
+  if (estimate && valid) {
+    state.current = probeFromEstimate(estimate);
+    state.referenceBeatMean = estimate.beatMean;
+  } else {
+    state.current = null;
+  }
+  return {
+    bpm: estimate?.bpm ?? 0,
+    prominence: estimate?.prominence ?? 0,
+    autocorrPeak: estimate?.autocorrPeak ?? 0,
+    valid,
+  };
 }
 
 function* buildRoughSegments(
