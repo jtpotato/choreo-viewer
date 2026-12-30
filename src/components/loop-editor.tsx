@@ -55,11 +55,10 @@ function SavedSections(props: SavedSectionsProps) {
       label="Sections"
       summary={String(sortedLoops.length)}
       expanded={expanded}
-      controlsId="pane-sections-body"
       onToggle={onToggle}
       action={<button className="pane-action" disabled={!active || !bpm} onClick={onSaveSection}>Save current loop</button>}
     />
-    <PaneBody pane="sections" id="pane-sections-body" expanded={expanded}>
+    <PaneBody pane="sections" expanded={expanded}>
       {sortedLoops.length > 0 ? <ol>
         {sortedLoops.map((section, index) => <li key={section.id}>
           <button className="saved-section-load" disabled={!bpm} onClick={() => onLoadSection(section)} aria-label={`Load Section ${index + 1}`}>
@@ -111,7 +110,9 @@ export function LoopEditor(props: LoopEditorProps) {
   const loopStart = config.loopStart;
   const loopEnd = config.loopEnd;
   const active = loopStart !== null && loopEnd !== null;
-  const loopSummary = `${bars} ${bars === 1 ? "bar" : "bars"}${active ? " · A–B" : ""}`;
+  const loopSummary = loopStart !== null && loopEnd !== null
+    ? `${formatBarLength(loopStart, loopEnd, config, barDuration)} · A–B`
+    : `${bars} ${bars === 1 ? "bar" : "bars"}`;
   const ticks = useMemo(() => {
     const barTimes = config.barTimes;
     const stride = Math.max(1, Math.ceil(barTimes.length / MAX_TICK_COUNT));
@@ -133,10 +134,9 @@ export function LoopEditor(props: LoopEditorProps) {
         label="Loop"
         summary={loopSummary}
         expanded={panes.loop}
-        controlsId="pane-loop-body"
         onToggle={() => onTogglePane("loop")}
       />
-      <PaneBody pane="loop" id="pane-loop-body" expanded={panes.loop}>
+      <PaneBody pane="loop" expanded={panes.loop}>
         <div className={`loop-track ${active ? "loop-active" : ""}`}>
           <div className="timeline-rail">
             <div className="track-line" />

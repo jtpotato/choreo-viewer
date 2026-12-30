@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, type RefObject } from "react";
 import { formatTime } from "@/lib/format-time";
 import { findActiveLyric, offsetLyricTime } from "@/lib/lyrics";
 import type { ActiveLyric, LyricSection, ParsedLyrics, SongCandidate } from "@/lib/lyrics-types";
-import { LyricsIcon } from "./choreo-icons";
 import { PaneBody, PaneHeader } from "./pane";
 import type { LyricsStatus } from "./use-choreo-lyrics";
 
@@ -223,12 +222,27 @@ export function LyricsPanel(props: LyricsPanelProps) {
   const summary = currentSection ? currentSection.toUpperCase() : song?.trackName;
 
   useEffect(() => {
+    if (!expanded) return;
     const container = listRef.current;
-    const element = activeRef.current;
-    if (!container || !element) return;
-    const top = element.offsetTop - container.clientHeight / 2 + element.clientHeight / 2;
-    container.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
-  }, [activeKey]);
+    if (!container) return;
+    const centerActive = (behavior: ScrollBehavior) => {
+      const element = activeRef.current;
+      if (!element) return;
+      const top = element.offsetTop - container.clientHeight / 2 + element.clientHeight / 2;
+      container.scrollTo({ top: Math.max(0, top), behavior });
+    };
+    if (container.clientHeight > 0) centerActive("smooth");
+    if (typeof ResizeObserver === "undefined") return;
+    let lastHeight = container.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const height = container.clientHeight;
+      if (height === lastHeight) return;
+      lastHeight = height;
+      if (height > 0) centerActive("auto");
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [activeKey, expanded]);
 
   useEffect(() => {
     listRef.current?.scrollTo({ top: 0 });
@@ -238,13 +252,11 @@ export function LyricsPanel(props: LyricsPanelProps) {
     <PaneHeader
       pane="lyrics"
       label="Lyrics"
-      icon={<div className="panel-icon"><LyricsIcon /></div>}
       summary={summary}
       expanded={expanded}
-      controlsId="pane-lyrics-body"
       onToggle={onToggle}
     />
-    <PaneBody pane="lyrics" id="pane-lyrics-body" expanded={expanded}>
+    <PaneBody pane="lyrics" expanded={expanded}>
       <IdentifyForm
         query={query}
         searching={status === "searching"}

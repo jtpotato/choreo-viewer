@@ -134,10 +134,9 @@ function ToolsColumn({ controller, panes, onTogglePane }: ColumnProps) {
         label="Tempo"
         summary={tempoSummary}
         expanded={panes.tempo}
-        controlsId="pane-tempo-body"
         onToggle={() => onTogglePane("tempo")}
       />
-      <PaneBody pane="tempo" id="pane-tempo-body" expanded={panes.tempo}>
+      <PaneBody pane="tempo" expanded={panes.tempo}>
         <div className="tempo-display">
           <label className="tempo-input-wrap"><span>BPM</span><input aria-label="Tempo in beats per minute" type="number" inputMode="numeric" enterKeyHint="done" min="30" max="300" value={practice.bpmInput} placeholder="—" onChange={(event) => practice.setBpmInput(event.target.value)} onBlur={saveManualBpm} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label>
           <button className={`analyze-button ${analysis.analyzing ? "is-listening" : ""}`} onClick={() => {

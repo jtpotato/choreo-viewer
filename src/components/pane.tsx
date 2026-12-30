@@ -6,25 +6,22 @@ interface PaneHeaderProps {
   pane: PaneId;
   label: string;
   summary?: string;
-  icon?: ReactNode;
   action?: ReactNode;
   expanded: boolean;
-  controlsId: string;
   onToggle: () => void;
 }
 
 export function PaneHeader(props: PaneHeaderProps) {
-  const { pane, label, summary, icon, action, expanded, controlsId, onToggle } = props;
+  const { pane, label, summary, action, expanded, onToggle } = props;
   return <div className="pane-header">
     <button
       type="button"
       className="pane-toggle"
       data-pane={pane}
       aria-expanded={expanded}
-      aria-controls={controlsId}
+      aria-controls={`pane-${pane}-body`}
       onClick={onToggle}
     >
-      {icon}
       <span className="pane-label">{label}</span>
       {summary ? <span className="pane-summary" title={summary}>{" · "}{summary}</span> : null}
       <ChevronIcon />
@@ -35,19 +32,18 @@ export function PaneHeader(props: PaneHeaderProps) {
 
 interface PaneBodyProps {
   pane: PaneId;
-  id: string;
   expanded: boolean;
   children: ReactNode;
 }
 
 export function PaneBody(props: PaneBodyProps) {
-  const { pane, id, expanded, children } = props;
+  const { pane, expanded, children } = props;
   return <div
-    id={id}
+    id={`pane-${pane}-body`}
     className="pane-body"
     data-pane={pane}
     data-expanded={expanded}
-    aria-hidden={!expanded}
+    aria-hidden={expanded ? undefined : true}
     inert={!expanded}
   >
     <div className="pane-body-inner">
