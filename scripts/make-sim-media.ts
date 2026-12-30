@@ -20,7 +20,7 @@ const ENCODE_ARGS = [
 ];
 
 const CLICK_120 = "0.8*exp(-40*mod(t\\,0.5))*sin(2*PI*1200*t)";
-const CLICK_TEMPO_CHANGE = "0.8*exp(-40*if(lt(t\\,30)\\,mod(t\\,0.5)\\,30+mod(t-30\\,60/140)))*sin(2*PI*1200*t)";
+const CLICK_TEMPO_CHANGE = "0.8*exp(-40*if(lt(t\\,30)\\,mod(t\\,0.5)\\,mod(t-30\\,60/140)))*sin(2*PI*1200*t)";
 
 interface MediaSpec {
   key: string;
