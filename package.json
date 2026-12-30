@@ -6,10 +6,11 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "bun lint",
-    "test": "bun test",
+    "lint": "bun scripts/timed.ts lint bun lint --no-script",
+    "test": "bun scripts/timed.ts test bun test",
     "sim": "bun sim/run.ts",
-    "sim:media": "bun scripts/make-sim-media.ts"
+    "sim:media": "bun scripts/make-sim-media.ts",
+    "typecheck": "bun scripts/timed.ts typecheck bunx tsc --noEmit"
   },
   "dependencies": {
     "next": "15.5.28",
