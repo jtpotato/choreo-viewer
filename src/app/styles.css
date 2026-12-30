@@ -405,7 +405,7 @@ input[type="range"]::-moz-range-thumb { width: 8px; height: 8px; border: 1px sol
   .tools-column[data-lyrics-expanded="false"] .lyrics-panel,
   html[data-pane-lyrics="collapsed"] .lyrics-panel { flex-grow: 0; }
   .tools-column[data-lyrics-expanded="false"][data-tempo-expanded="true"] .beat-panel,
-  html[data-pane-lyrics="collapsed"][data-pane-tempo="expanded"] .beat-panel { flex: 1 0 auto; max-height: 100%; }
+  html[data-pane-lyrics="collapsed"][data-pane-tempo="expanded"] .beat-panel { flex: 1 1 auto; min-height: 0; max-height: calc(100% - 64px); }
 }
 
 html[data-pane-tempo="collapsed"] .pane-body[data-pane="tempo"],
