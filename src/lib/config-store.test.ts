@@ -1,42 +1,263 @@
 import { describe, expect, test } from "bun:test";
-import { loadConfig, saveConfig, type ConfigStorage } from "./config-store";
-import { DEFAULT_CONFIG, type PracticeConfig } from "./types";
+import { loadConfig, saveConfig } from "./config-store";
+import { createRng, MemoryStorage, pick, randFloat, randInt } from "./property-testing";
+import { normalizeTempoMap } from "./tempo-map";
+import { DEFAULT_CONFIG, type PracticeConfig, type SavedLoop, type TempoSegment } from "./types";
 
-class MemoryStorage implements ConfigStorage {
-  items = new Map<string, string>();
-  getItem(key: string): string | null {
-    return this.items.get(key) ?? null;
-  }
-  setItem(key: string, value: string): void {
-    this.items.set(key, value);
-  }
-}
+const SEED = 0xc0f1e5;
+const CASES = 250;
 
-const failingStorage: ConfigStorage = {
-  getItem() {
-    throw new Error("SecurityError");
-  },
-  setItem() {
-    throw new Error("QuotaExceededError");
-  },
+const INVALID_FIELDS: Record<string, unknown[]> = {
+  meter: [0, 2, 5, "4", null],
+  bpm: [0, -10, "120", true, undefined],
+  beatOffset: [null, "0", Number.NaN, undefined],
+  beatTimes: ["x", {}, null, 5],
+  barTimes: ["x", {}, null, 5],
+  tempoMap: ["120", {}, null, 5],
+  mirrored: ["true", 1, null, 0],
+  loopStart: ["1", true, undefined],
+  loopEnd: ["1", true, undefined],
+  savedLoops: ["x", {}, null, 5],
 };
 
-function validConfig(overrides: Partial<PracticeConfig> = {}): PracticeConfig {
-  return { ...DEFAULT_CONFIG, ...overrides };
+function roundMs(value: number): number {
+  return Math.round(value * 1000) / 1000;
 }
 
-function stored(value: unknown): MemoryStorage {
-  const storage = new MemoryStorage();
-  storage.items.set("key", JSON.stringify(value));
-  return storage;
+function randomTime(rng: () => number): number {
+  return roundMs(randFloat(rng, 0, 300));
 }
 
-describe("loadConfig", () => {
-  test("returns defaults when nothing is stored", () => {
-    expect(loadConfig("key", undefined, new MemoryStorage())).toEqual(DEFAULT_CONFIG);
+function randomTempoMap(rng: () => number): TempoSegment[] {
+  const count = randInt(rng, 0, 6);
+  const map: TempoSegment[] = [];
+  let start = 0;
+  for (let index = 0; index < count; index += 1) {
+    if (index > 0) start = roundMs(start + randFloat(rng, 0.25, 30));
+    map.push({ startTime: start, bpm: roundMs(randFloat(rng, 30, 300)) });
+  }
+  return map;
+}
+
+function randomLoops(rng: () => number): SavedLoop[] {
+  const count = randInt(rng, 0, 5);
+  const loops: SavedLoop[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const startBeat = randInt(rng, 0, 32);
+    loops.push({ id: `loop-${index}-${randInt(rng, 0, 99)}`, startBeat, endBeat: startBeat + randInt(rng, 1, 8) });
+  }
+  return loops;
+}
+
+function randomValidConfig(rng: () => number): PracticeConfig {
+  return {
+    meter: pick(rng, [3, 4] as const),
+    bpm: rng() < 0.25 ? null : roundMs(randFloat(rng, 1, 300)),
+    beatOffset: roundMs(randFloat(rng, -2, 2)),
+    beatTimes: Array.from({ length: randInt(rng, 0, 12) }, () => randomTime(rng)),
+    barTimes: Array.from({ length: randInt(rng, 0, 8) }, () => randomTime(rng)),
+    tempoMap: randomTempoMap(rng),
+    mirrored: rng() < 0.5,
+    loopStart: rng() < 0.4 ? null : roundMs(randFloat(rng, 0, 60)),
+    loopEnd: rng() < 0.4 ? null : roundMs(randFloat(rng, 0, 60)),
+    savedLoops: randomLoops(rng),
+  };
+}
+
+function randomJsonValue(rng: () => number, depth = 0): unknown {
+  const roll = rng();
+  if (depth < 2 && roll < 0.15) {
+    return Array.from({ length: randInt(rng, 0, 4) }, () => randomJsonValue(rng, depth + 1));
+  }
+  if (depth < 2 && roll < 0.3) {
+    const object: Record<string, unknown> = {};
+    for (let index = 0; index < randInt(rng, 0, 5); index += 1) {
+      const key = pick(rng, [
+        "meter", "bpm", "beatOffset", "beatTimes", "barTimes", "tempoMap",
+        "mirrored", "loopStart", "loopEnd", "savedLoops", "extra",
+      ]);
+      object[key] = randomJsonValue(rng, depth + 1);
+    }
+    return object;
+  }
+  return pick(rng, [null, true, false, 0, -1, 0.5, 3, 4, 5, 120, "120", "x", Number.NaN, Number.POSITIVE_INFINITY]);
+}
+
+function corruptConfig(rng: () => number): Record<string, unknown> {
+  const config = { ...randomValidConfig(rng) } as Record<string, unknown>;
+  const field = pick(rng, Object.keys(INVALID_FIELDS));
+  config[field] = pick(rng, INVALID_FIELDS[field]!);
+  return config;
+}
+
+function randomDirtyTimes(rng: () => number): unknown[] {
+  return Array.from({ length: randInt(rng, 0, 8) }, () => pick(rng, [
+    0, randomTime(rng), -1, -0.5, "2", null, Number.NaN, Number.POSITIVE_INFINITY, true, {},
+  ]));
+}
+
+function randomDirtyTempoMap(rng: () => number): unknown[] {
+  const entries: unknown[] = [];
+  for (let index = 0; index < randInt(rng, 0, 6); index += 1) {
+    if (rng() < 0.25) {
+      entries.push(pick(rng, [
+        null, "x", { startTime: -1, bpm: 120 }, { startTime: 2, bpm: 0 },
+        { startTime: 2, bpm: "120" }, { startTime: Number.NaN, bpm: 120 },
+      ]));
+    } else {
+      entries.push({ startTime: roundMs(randFloat(rng, 0, 30)), bpm: roundMs(randFloat(rng, 1, 500)) });
+    }
+  }
+  return entries;
+}
+
+function randomDirtyLoops(rng: () => number): { raw: unknown[]; expected: SavedLoop[] } {
+  const raw: unknown[] = [];
+  const expected: SavedLoop[] = [];
+  for (let index = 0; index < randInt(rng, 0, 6); index += 1) {
+    if (rng() < 0.5) {
+      const startBeat = randInt(rng, 0, 16);
+      const loop = { id: `loop-${index}`, startBeat, endBeat: startBeat + randInt(rng, 1, 8), extra: rng() < 0.5 ? true : "x" };
+      raw.push(loop);
+      expected.push({ id: loop.id, startBeat: loop.startBeat, endBeat: loop.endBeat });
+    } else {
+      raw.push(pick(rng, [
+        null, "nope",
+        { id: "equal", startBeat: 4, endBeat: 4 },
+        { id: "reversed", startBeat: 8, endBeat: 4 },
+        { id: "negative", startBeat: -1, endBeat: 4 },
+        { id: "fractional", startBeat: 0.5, endBeat: 4 },
+        { id: "fractional-end", startBeat: 0, endBeat: 1.5 },
+        { startBeat: 0, endBeat: 4 },
+      ]));
+    }
+  }
+  return { raw, expected };
+}
+
+function expectNormalizedMap(map: TempoSegment[]): void {
+  if (map.length === 0) return;
+  expect(map[0]!.startTime).toBe(0);
+  for (let index = 0; index < map.length; index += 1) {
+    const segment = map[index]!;
+    expect(segment.bpm).toBeGreaterThanOrEqual(30);
+    expect(segment.bpm).toBeLessThanOrEqual(300);
+    if (index > 0) expect(segment.startTime).toBeGreaterThan(map[index - 1]!.startTime);
+  }
+}
+
+function expectValidConfig(config: PracticeConfig): void {
+  expect([3, 4]).toContain(config.meter);
+  expect(config.bpm === null || (Number.isFinite(config.bpm) && config.bpm > 0)).toBe(true);
+  expect(Number.isFinite(config.beatOffset)).toBe(true);
+  expect(typeof config.mirrored).toBe("boolean");
+  expect(config.loopStart === null || Number.isFinite(config.loopStart)).toBe(true);
+  expect(config.loopEnd === null || Number.isFinite(config.loopEnd)).toBe(true);
+  for (const list of [config.beatTimes, config.barTimes]) {
+    for (const time of list) {
+      expect(Number.isFinite(time)).toBe(true);
+      expect(time).toBeGreaterThanOrEqual(0);
+    }
+  }
+  expectNormalizedMap(config.tempoMap);
+  for (const loop of config.savedLoops) {
+    expect(typeof loop.id).toBe("string");
+    expect(Number.isInteger(loop.startBeat)).toBe(true);
+    expect(Number.isInteger(loop.endBeat)).toBe(true);
+    expect(loop.startBeat).toBeGreaterThanOrEqual(0);
+    expect(loop.endBeat).toBeGreaterThan(loop.startBeat);
+    expect(Object.keys(loop).sort()).toEqual(["endBeat", "id", "startBeat"]);
+  }
+}
+
+describe("config-store property simulations", () => {
+  test("round-trips random valid configs through save and load", () => {
+    const rng = createRng(SEED);
+    for (let caseIndex = 0; caseIndex < CASES; caseIndex += 1) {
+      const storage = new MemoryStorage();
+      const config = randomValidConfig(rng);
+      saveConfig("key", config, storage);
+      expect(loadConfig("key", undefined, storage)).toEqual(config);
+      expect(JSON.parse(storage.getItem("key") ?? "null")).toEqual(config);
+    }
   });
 
-  test("returns fresh defaults so callers cannot mutate shared state", () => {
+  test("always yields a valid config for corrupt or JSON-ish input", () => {
+    const rng = createRng(SEED + 1);
+    const rawStrings = ["{not json", "", "null", "[]", "\"string\"", "42", "true", "undefined", "{", "[1,2,3]"];
+    for (let caseIndex = 0; caseIndex < CASES; caseIndex += 1) {
+      const storage = new MemoryStorage();
+      const value = randomJsonValue(rng);
+      storage.items.set("key", JSON.stringify(value));
+      const loaded = loadConfig("key", undefined, storage);
+      expectValidConfig(loaded);
+    }
+    for (const raw of rawStrings) {
+      const storage = new MemoryStorage();
+      storage.items.set("key", raw);
+      expect(loadConfig("key", undefined, storage)).toEqual(DEFAULT_CONFIG);
+    }
+  });
+
+  test("rejects configs with one corrupted required or optional field", () => {
+    const rng = createRng(SEED + 2);
+    for (let caseIndex = 0; caseIndex < CASES; caseIndex += 1) {
+      const storage = new MemoryStorage();
+      storage.items.set("key", JSON.stringify(corruptConfig(rng)));
+      expect(loadConfig("key", undefined, storage)).toEqual(DEFAULT_CONFIG);
+    }
+  });
+
+  test("normalizes stored beatTimes, barTimes, tempoMap and savedLoops", () => {
+    const rng = createRng(SEED + 3);
+    for (let caseIndex = 0; caseIndex < CASES; caseIndex += 1) {
+      const base = randomValidConfig(rng);
+      const rawBeatTimes = randomDirtyTimes(rng);
+      const rawBarTimes = randomDirtyTimes(rng);
+      const rawTempoMap = randomDirtyTempoMap(rng);
+      const loops = randomDirtyLoops(rng);
+      const stored = {
+        ...base,
+        beatTimes: rawBeatTimes,
+        barTimes: rawBarTimes,
+        tempoMap: rawTempoMap,
+        savedLoops: loops.raw,
+      };
+      const storage = new MemoryStorage();
+      storage.items.set("key", JSON.stringify(stored));
+      const loaded = loadConfig("key", undefined, storage);
+      expect(loaded.meter).toBe(base.meter);
+      expect(loaded.bpm).toBe(base.bpm);
+      expect(loaded.beatOffset).toBe(base.beatOffset);
+      expect(loaded.mirrored).toBe(base.mirrored);
+      expect(loaded.loopStart).toBe(base.loopStart);
+      expect(loaded.loopEnd).toBe(base.loopEnd);
+      expect(loaded.beatTimes).toEqual(rawBeatTimes.filter((time): time is number => (
+        typeof time === "number" && Number.isFinite(time) && time >= 0
+      )));
+      expect(loaded.barTimes).toEqual(rawBarTimes.filter((time): time is number => (
+        typeof time === "number" && Number.isFinite(time) && time >= 0
+      )));
+      expect(loaded.tempoMap).toEqual(normalizeTempoMap(rawTempoMap));
+      expect(loaded.savedLoops).toEqual(loops.expected);
+    }
+  });
+
+  test("migrates from the legacy key and prefers the current key", () => {
+    const rng = createRng(SEED + 4);
+    for (let caseIndex = 0; caseIndex < 100; caseIndex += 1) {
+      const legacy = randomValidConfig(rng);
+      const current = randomValidConfig(rng);
+      const storage = new MemoryStorage();
+      storage.items.set("eightcount:v1:abc", JSON.stringify(legacy));
+      expect(loadConfig("choreo-viewer:v1:abc", "eightcount:v1:abc", storage)).toEqual(legacy);
+      expect(loadConfig("choreo-viewer:v1:abc", undefined, storage)).toEqual(DEFAULT_CONFIG);
+      saveConfig("choreo-viewer:v1:abc", current, storage);
+      expect(loadConfig("choreo-viewer:v1:abc", "eightcount:v1:abc", storage)).toEqual(current);
+    }
+  });
+
+  test("returns fresh defaults and survives failing or missing storage", () => {
     const storage = new MemoryStorage();
     const first = loadConfig("missing", undefined, storage);
     first.beatTimes.push(1);
@@ -49,209 +270,25 @@ describe("loadConfig", () => {
     expect(DEFAULT_CONFIG.beatTimes).toEqual([]);
     expect(DEFAULT_CONFIG.savedLoops).toEqual([]);
     expect(DEFAULT_CONFIG.tempoMap).toEqual([]);
-  });
-
-  test("returns defaults for corrupt JSON", () => {
-    const storage = new MemoryStorage();
-    storage.items.set("key", "{not json");
-    expect(loadConfig("key", undefined, storage)).toEqual(DEFAULT_CONFIG);
-  });
-
-  test("migrates from the legacy key when the current key is absent", () => {
-    const storage = new MemoryStorage();
-    storage.items.set("eightcount:v1:abc", JSON.stringify(validConfig({ bpm: 120 })));
-    expect(loadConfig("choreo-viewer:v1:abc", "eightcount:v1:abc", storage).bpm).toBe(120);
-  });
-
-  test("prefers the current key over the legacy key", () => {
-    const storage = new MemoryStorage();
-    storage.items.set("current", JSON.stringify(validConfig({ bpm: 90 })));
-    storage.items.set("legacy", JSON.stringify(validConfig({ bpm: 140 })));
-    expect(loadConfig("current", "legacy", storage).bpm).toBe(90);
-  });
-
-  test("round-trips a saved config", () => {
-    const storage = new MemoryStorage();
-    const config = validConfig({
-      meter: 3,
-      bpm: 132,
-      beatOffset: 0.25,
-      beatTimes: [0.5, 1, 1.5],
-      barTimes: [0.5],
-      tempoMap: [{ startTime: 0, bpm: 120 }, { startTime: 4, bpm: 90 }],
-      mirrored: true,
-      loopStart: 1,
-      loopEnd: 3,
-      savedLoops: [{ id: "loop-1", startBeat: 0, endBeat: 4 }],
-    });
-    saveConfig("key", config, storage);
-    expect(loadConfig("key", undefined, storage)).toEqual(config);
-  });
-
-  test("falls back when required fields are missing or invalid", () => {
-    expect(loadConfig("key", undefined, stored({ meter: 5, bpm: null, beatOffset: 0 }))).toEqual(DEFAULT_CONFIG);
-    expect(loadConfig("key", undefined, stored({ meter: 4, bpm: null, beatOffset: null }))).toEqual(DEFAULT_CONFIG);
-    expect(loadConfig("key", undefined, stored([]))).toEqual(DEFAULT_CONFIG);
-    expect(loadConfig("key", undefined, stored("string"))).toEqual(DEFAULT_CONFIG);
-    expect(loadConfig("key", undefined, stored(null))).toEqual(DEFAULT_CONFIG);
-  });
-
-  test("rejects non-finite numeric fields", () => {
-    const base = { meter: 4, bpm: null, beatOffset: 0, loopStart: null, loopEnd: null };
-    for (const field of ["bpm", "beatOffset", "loopStart", "loopEnd"]) {
-      const storage = new MemoryStorage();
-      storage.items.set("key", JSON.stringify({ ...base, [field]: Number.POSITIVE_INFINITY }));
-      expect(loadConfig("key", undefined, storage)).toEqual(DEFAULT_CONFIG);
-    }
-  });
-
-  test("rejects non-positive bpm", () => {
-    expect(loadConfig("key", undefined, stored(validConfig({ bpm: 0 })))).toEqual(DEFAULT_CONFIG);
-    expect(loadConfig("key", undefined, stored(validConfig({ bpm: -10 })))).toEqual(DEFAULT_CONFIG);
-  });
-
-  test("keeps only finite non-negative beat and bar times", () => {
-    const storage = stored({
-      ...validConfig(),
-      beatTimes: [0, 1.5, -1, "2", null, 3],
-      barTimes: [0.25, -0.5, "x"],
-    });
-    const loaded = loadConfig("key", undefined, storage);
-    expect(loaded.beatTimes).toEqual([0, 1.5, 3]);
-    expect(loaded.barTimes).toEqual([0.25]);
-  });
-
-  test("drops malformed saved loops and normalizes valid ones", () => {
-    const storage = stored({
-      ...validConfig(),
-      savedLoops: [
-        { id: "ok", startBeat: 0, endBeat: 4, extra: true },
-        { id: "equal", startBeat: 4, endBeat: 4 },
-        { id: "reversed", startBeat: 8, endBeat: 4 },
-        { id: "negative", startBeat: -1, endBeat: 4 },
-        { id: "fractional", startBeat: 0.5, endBeat: 4 },
-        { startBeat: 0, endBeat: 4 },
-        null,
-        "nope",
-      ],
-    });
-    expect(loadConfig("key", undefined, storage).savedLoops).toEqual([{ id: "ok", startBeat: 0, endBeat: 4 }]);
-  });
-
-  test("defaults optional arrays when omitted", () => {
-    const storage = stored({ meter: 4, bpm: 100, beatOffset: 0, loopStart: null, loopEnd: null });
-    const loaded = loadConfig("key", undefined, storage);
-    expect(loaded.beatTimes).toEqual([]);
-    expect(loaded.barTimes).toEqual([]);
-    expect(loaded.tempoMap).toEqual([]);
-    expect(loaded.savedLoops).toEqual([]);
-    expect(loaded.mirrored).toBe(false);
-  });
-
-  test("migrates old saved configs without a tempoMap to an empty map", () => {
-    const legacy = {
-      meter: 4,
-      bpm: 128,
-      beatOffset: 0.1,
-      beatTimes: [0.1, 0.5688],
-      barTimes: [0.1],
-      mirrored: false,
-      loopStart: null,
-      loopEnd: null,
-      savedLoops: [],
-    };
-    const loaded = loadConfig("key", undefined, stored(legacy));
-    expect(loaded.bpm).toBe(128);
-    expect(loaded.tempoMap).toEqual([]);
-    expect(loaded.beatTimes).toEqual([0.1, 0.5688]);
-  });
-
-  test("normalizes tempoMap entries on load", () => {
-    const storage = stored({
-      ...validConfig(),
-      tempoMap: [
-        { startTime: 8, bpm: 90 },
-        { startTime: 2, bpm: 10 },
-        { startTime: 2, bpm: 140 },
-        { startTime: 4, bpm: 999 },
-        { startTime: -1, bpm: 120 },
-        { startTime: 5, bpm: 0 },
-        { startTime: 6, bpm: "fast" },
-        { startTime: "7", bpm: 120 },
-        { startTime: 9, bpm: null },
-        null,
-        "nope",
-      ],
-    });
-    expect(loadConfig("key", undefined, storage).tempoMap).toEqual([
-      { startTime: 0, bpm: 140 },
-      { startTime: 4, bpm: 300 },
-      { startTime: 8, bpm: 90 },
-    ]);
-  });
-
-  test("forces the first tempoMap segment to start at zero", () => {
-    const storage = stored({
-      ...validConfig(),
-      tempoMap: [{ startTime: 3, bpm: 110 }, { startTime: 6, bpm: 150 }],
-    });
-    expect(loadConfig("key", undefined, storage).tempoMap).toEqual([
-      { startTime: 0, bpm: 110 },
-      { startTime: 6, bpm: 150 },
-    ]);
-  });
-
-  test("falls back to defaults when tempoMap is not an array", () => {
-    expect(loadConfig("key", undefined, stored({ ...validConfig(), tempoMap: "120" }))).toEqual(DEFAULT_CONFIG);
-    expect(loadConfig("key", undefined, stored({ ...validConfig(), tempoMap: { startTime: 0, bpm: 120 } }))).toEqual(DEFAULT_CONFIG);
-    expect(loadConfig("key", undefined, stored({ ...validConfig(), tempoMap: null }))).toEqual(DEFAULT_CONFIG);
-  });
-
-  test("drops invalid tempoMap entries without discarding the rest of the config", () => {
-    const storage = stored({
-      ...validConfig({ bpm: 120, beatOffset: 0.5 }),
-      tempoMap: [{ startTime: 0, bpm: 120 }, { startTime: 4, bpm: -20 }, { startTime: 6, bpm: 100 }],
-    });
-    const loaded = loadConfig("key", undefined, storage);
-    expect(loaded.bpm).toBe(120);
-    expect(loaded.beatOffset).toBe(0.5);
-    expect(loaded.tempoMap).toEqual([{ startTime: 0, bpm: 120 }, { startTime: 6, bpm: 100 }]);
-  });
-
-  test("returns fresh tempoMap arrays so callers cannot mutate shared defaults", () => {
-    const storage = new MemoryStorage();
-    const first = loadConfig("missing", undefined, storage);
-    first.tempoMap.push({ startTime: 0, bpm: 120 });
-    const second = loadConfig("missing", undefined, storage);
-    expect(second.tempoMap).toEqual([]);
-    expect(DEFAULT_CONFIG.tempoMap).toEqual([]);
-  });
-
-  test("survives throwing or unavailable storage", () => {
-    expect(loadConfig("key", undefined, failingStorage)).toEqual(DEFAULT_CONFIG);
+    const failing = new MemoryStorage();
+    failing.failing = true;
+    expect(loadConfig("key", undefined, failing)).toEqual(DEFAULT_CONFIG);
     expect(loadConfig("key", undefined, null)).toEqual(DEFAULT_CONFIG);
-    expect(() => saveConfig("key", DEFAULT_CONFIG, failingStorage)).not.toThrow();
+    expect(() => saveConfig("key", DEFAULT_CONFIG, failing)).not.toThrow();
     expect(() => saveConfig("key", DEFAULT_CONFIG, null)).not.toThrow();
   });
 
-  test("uses the global localStorage by default when available", () => {
+  test("uses the global localStorage when present and tolerates its absence", () => {
     const original = globalThis.localStorage;
     try {
       const storage = new MemoryStorage();
-      storage.items.set("key", JSON.stringify(validConfig({ bpm: 111 })));
+      const config = { ...DEFAULT_CONFIG, bpm: 111 };
+      saveConfig("key", config, storage);
       Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true, writable: true });
-      expect(loadConfig("key").bpm).toBe(111);
-    } finally {
-      Object.defineProperty(globalThis, "localStorage", { value: original, configurable: true, writable: true });
-    }
-  });
-
-  test("survives an unavailable global localStorage", () => {
-    const original = globalThis.localStorage;
-    try {
+      expect(loadConfig("key")).toEqual(config);
       Object.defineProperty(globalThis, "localStorage", { value: undefined, configurable: true, writable: true });
       expect(loadConfig("key")).toEqual(DEFAULT_CONFIG);
-      expect(() => saveConfig("key", DEFAULT_CONFIG)).not.toThrow();
+      expect(() => saveConfig("key", config)).not.toThrow();
     } finally {
       Object.defineProperty(globalThis, "localStorage", { value: original, configurable: true, writable: true });
     }
