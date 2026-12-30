@@ -161,16 +161,7 @@ interface LyricsBodyProps {
 function LyricsBody(props: LyricsBodyProps) {
   const { lyrics, active, offset, listRef, activeRef, onSeek } = props;
   if (lyrics.lineCount === 0) return null;
-  return <>
-    {!lyrics.timed && <p className="lyrics-status">Timed lyrics aren't available — showing plain lyrics.</p>}
-    <SectionChips
-      sections={lyrics.sections}
-      activeSectionIndex={active ? active.sectionIndex : -1}
-      offset={offset}
-      onSeek={onSeek}
-    />
-    <LyricsList lyrics={lyrics} active={active} offset={offset} listRef={listRef} activeRef={activeRef} onSeek={onSeek} />
-  </>;
+  return <LyricsList lyrics={lyrics} active={active} offset={offset} listRef={listRef} activeRef={activeRef} onSeek={onSeek} />;
 }
 
 function LyricsStatusLine({ status, message }: { status: LyricsStatus; message: string }) {
@@ -265,7 +256,16 @@ export function LyricsPanel(props: LyricsPanelProps) {
         onIdentify={onIdentify}
       />
       <LyricsStatusLine status={status} message={message} />
-      {song && <MatchedSong song={song} results={results} onSelect={onSelect} onClear={onClear} />}
+      {song && <div className="lyrics-song-bar">
+        <MatchedSong song={song} results={results} onSelect={onSelect} onClear={onClear} />
+        {lyrics && lyrics.lineCount > 0 && <SectionChips
+          sections={lyrics.sections}
+          activeSectionIndex={active ? active.sectionIndex : -1}
+          offset={offset}
+          onSeek={onSeek}
+        />}
+      </div>}
+      {song && lyrics && lyrics.lineCount > 0 && !lyrics.timed && <p className="lyrics-status">Timed lyrics aren't available — showing plain lyrics.</p>}
       {song && lyrics && <LyricsBody lyrics={lyrics} active={active} offset={offset} listRef={listRef} activeRef={activeRef} onSeek={onSeek} />}
       <LyricsHint song={song} lyrics={lyrics} status={status} hasVideo={hasVideo} />
     </PaneBody>
