@@ -20,120 +20,228 @@ import type {
   TempoEstimate,
   TempoScratch,
 } from "./tempo-types";
-import { clamp, sampleRangeAt, tempoPrior } from "./tempo-util";
+import { clamp, tempoPrior } from "./tempo-util";
+
+const COARSE_PERIOD_OFFSETS = [-0.4, -0.2, 0, 0.2, 0.4];
+const COARSE_PERIOD_STEP = 0.2;
+const FINE_PERIOD_OFFSETS = [-0.3, -0.24, -0.18, -0.12, -0.06, 0, 0.06, 0.12, 0.18, 0.24, 0.3];
+const MAX_AC_SECONDS = 40;
+const PROBE_PHASE_STEP = 1;
+
+export interface TempoProbe {
+  bpm: number;
+  prominence: number;
+  autocorrPeak: number;
+  beatMean: number;
+  alternation: number;
+  halfBeat: number;
+  beatCount: number;
+}
+
+export interface ProbeRangeInput {
+  values: Float32Array;
+  frameRate: number;
+  startFrame: number;
+  endFrame: number;
+  bpm: number;
+  scratch?: TempoScratch;
+}
 
 export function createScratch(): TempoScratch {
   return {
     ac: new Float32Array(512),
     scores: new Float32Array(512),
     prefix: new Float64Array(0),
+    centered: new Float32Array(0),
   };
 }
 
-function fillCenteredPrefix(slice: SignalSlice, n: number, prefix: Float64Array): void {
-  const { values, start, meanEnv } = slice;
-  prefix[0] = 0;
-  for (let index = 0; index < n; index += 1) {
-    const value = (values[start + index] ?? 0) - meanEnv;
-    prefix[index + 1] = (prefix[index] ?? 0) + value * value;
-  }
+function emptyCombStats(): CombStats {
+  return {
+    phaseFrames: 0,
+    beatMean: 0,
+    beatSum: 0,
+    count: 0,
+    evenMean: 0,
+    oddMean: 0,
+    evenCount: 0,
+    oddCount: 0,
+    halfMean: 0,
+    halfCount: 0,
+    prominence: 0,
+  };
 }
 
-function lagCorrelationSum(slice: SignalSlice, lag: number, n: number): number {
-  const { values, start, meanEnv } = slice;
-  let sum = 0;
-  for (let index = lag; index < n; index += 1) {
-    sum += ((values[start + index] ?? 0) - meanEnv) * ((values[start + index - lag] ?? 0) - meanEnv);
-  }
-  return sum;
+function fillCentered(context: EstimateContext): void {
+  const { values, acStart, acN, acMean, scratch } = context;
+  if (scratch.centered.length < acN) scratch.centered = new Float32Array(Math.max(acN, 4096));
+  const out = scratch.centered;
+  for (let index = 0; index < acN; index += 1) out[index] = (values[acStart + index] ?? 0) - acMean;
 }
 
-export function* autocorrelationGenerator(
-  slice: SignalSlice,
+function correlateLag(y: Float32Array, m: number, lag: number): number {
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  let index = lag;
+  for (; index + 3 < m; index += 4) {
+    s0 += y[index]! * y[index - lag]!;
+    s1 += y[index + 1]! * y[index + 1 - lag]!;
+    s2 += y[index + 2]! * y[index + 2 - lag]!;
+    s3 += y[index + 3]! * y[index + 3 - lag]!;
+  }
+  for (; index < m; index += 1) s0 += y[index]! * y[index - lag]!;
+  return s0 + s1 + s2 + s3;
+}
+
+function* autocorrelateCentered(
+  y: Float32Array,
+  m: number,
   maxLag: number,
-  out: Float32Array,
   scratch: TempoScratch,
 ): Generator<void, void, void> {
-  const { start, end } = slice;
-  const n = end - start;
-  const limit = Math.min(maxLag, n - 1);
-  out.fill(0, 0, limit + 1);
-  if (n <= 1) return;
-  if (scratch.prefix.length < n + 1) {
-    scratch.prefix = new Float64Array(Math.max(n + 1, 2048));
-  }
+  const out = scratch.ac;
   const prefix = scratch.prefix;
-  fillCenteredPrefix(slice, n, prefix);
-  const total = prefix[n] ?? 0;
+  const limit = Math.min(maxLag, m - 1);
+  out.fill(0, 0, limit + 1);
+  if (m <= 1) return;
+  prefix[0] = 0;
+  let total = 0;
+  for (let index = 0; index < m; index += 1) {
+    const value = y[index]!;
+    total += value * value;
+    prefix[index + 1] = total;
+  }
   if (total <= 1e-12) return;
   out[0] = 1;
-  const yieldEvery = n > 20000 ? 1 : n > 5000 ? 4 : 16;
+  const yieldEvery = m > 5000 ? 1 : m > 1000 ? 8 : 32;
   for (let lag = 1; lag <= limit; lag += 1) {
-    const sum = lagCorrelationSum(slice, lag, n);
-    const left = total - (prefix[lag] ?? 0);
-    const right = prefix[n - lag] ?? 0;
+    const sum = correlateLag(y, m, lag);
+    const left = total - prefix[lag]!;
+    const right = prefix[m - lag]!;
     out[lag] = sum / Math.sqrt(Math.max(1e-12, left * right));
     if (lag % yieldEvery === 0) yield;
   }
 }
 
-function sampleAt(slice: SignalSlice, frame: number): number {
-  return sampleRangeAt(slice.values, slice.start, slice.end, frame);
-}
-
-function combAtPhase(slice: SignalSlice, periodFrames: number, phaseFrames: number): CombStats {
-  let step = Math.ceil((slice.start - phaseFrames) / periodFrames);
-  let frame = phaseFrames + step * periodFrames;
-  let sum = 0;
+function fillBeatStats(slice: SignalSlice, periodFrames: number, phaseFrames: number, out: CombStats): void {
+  const { values, start, end } = slice;
+  const last = end - 1;
+  const firstStep = Math.ceil((start - phaseFrames) / periodFrames);
+  let frame = phaseFrames + firstStep * periodFrames;
   let count = 0;
   let evenSum = 0;
-  let evenCount = 0;
   let oddSum = 0;
-  let oddCount = 0;
-  let halfSum = 0;
-  let halfCount = 0;
-  for (; frame < slice.end; frame += periodFrames, step += 1) {
-    const value = sampleAt(slice, frame);
-    sum += value;
+  for (let step = firstStep; frame < end; frame += periodFrames, step += 1) {
+    let value = values[last]!;
+    if (frame < last) {
+      const index = frame | 0;
+      const left = values[index]!;
+      value = left + (values[index + 1]! - left) * (frame - index);
+    }
+    if ((step & 1) === 0) evenSum += value;
+    else oddSum += value;
     count += 1;
-    if ((step & 1) === 0) {
-      evenSum += value;
-      evenCount += 1;
-    } else {
-      oddSum += value;
-      oddCount += 1;
-    }
-    const halfFrame = frame + periodFrames * 0.5;
-    if (halfFrame < slice.end) {
-      halfSum += sampleAt(slice, halfFrame);
-      halfCount += 1;
-    }
   }
-  const beatMean = count ? sum / count : 0;
-  return {
-    phaseFrames,
-    beatMean,
-    beatSum: sum,
-    count,
-    evenMean: evenCount ? evenSum / evenCount : 0,
-    oddMean: oddCount ? oddSum / oddCount : 0,
-    evenCount,
-    oddCount,
-    halfMean: halfCount ? halfSum / halfCount : 0,
-    halfCount,
-    prominence: beatMean / (slice.meanEnv + 1e-9),
-  };
+  const evenCount = (firstStep & 1) === 0 ? Math.ceil(count / 2) : Math.floor(count / 2);
+  const oddCount = count - evenCount;
+  const beatSum = evenSum + oddSum;
+  out.phaseFrames = phaseFrames;
+  out.beatSum = beatSum;
+  out.count = count;
+  out.evenCount = evenCount;
+  out.oddCount = oddCount;
+  out.beatMean = count ? beatSum / count : 0;
+  out.evenMean = evenCount ? evenSum / evenCount : 0;
+  out.oddMean = oddCount ? oddSum / oddCount : 0;
+  out.prominence = out.beatMean / (slice.meanEnv + 1e-9);
 }
 
-function bestPhaseForPeriod(slice: SignalSlice, periodFrames: number, phaseStep: number): CombStats {
+function fillHalfStats(slice: SignalSlice, periodFrames: number, phaseFrames: number, out: CombStats): void {
+  const { values, start, end } = slice;
+  const last = end - 1;
+  const firstStep = Math.ceil((start - phaseFrames) / periodFrames);
+  let frame = phaseFrames + firstStep * periodFrames + periodFrames * 0.5;
+  let sum = 0;
+  let count = 0;
+  for (; frame < end; frame += periodFrames) {
+    let value = values[last]!;
+    if (frame < last) {
+      const index = frame | 0;
+      const left = values[index]!;
+      value = left + (values[index + 1]! - left) * (frame - index);
+    }
+    sum += value;
+    count += 1;
+  }
+  out.halfCount = count;
+  out.halfMean = count ? sum / count : 0;
+}
+
+function combAtPhase(slice: SignalSlice, periodFrames: number, phaseFrames: number, needHalf: boolean): CombStats {
+  const stats = emptyCombStats();
+  fillBeatStats(slice, periodFrames, phaseFrames, stats);
+  if (needHalf) fillHalfStats(slice, periodFrames, phaseFrames, stats);
+  return stats;
+}
+
+const FOLD_CAPACITY = 512;
+let foldSums = new Float64Array(FOLD_CAPACITY);
+
+function ensureFoldBuffers(steps: number): void {
+  if (foldSums.length < steps) foldSums = new Float64Array(steps * 2);
+}
+
+function bestPhaseIndex(sums: Float64Array, steps: number, samples: number, startPhase: number): number {
+  const base = Math.floor(samples / steps);
+  const extra = samples % steps;
+  let bestPhase = 0;
+  let bestMean = -Infinity;
+  for (let index = 0; index < steps; index += 1) {
+    const relative = index >= startPhase ? index - startPhase : index - startPhase + steps;
+    const count = base + (relative < extra ? 1 : 0);
+    const mean = count ? sums[index]! / count : 0;
+    if (mean > bestMean) {
+      bestMean = mean;
+      bestPhase = index;
+    }
+  }
+  return bestPhase;
+}
+
+function bestPhaseForPeriod(
+  slice: SignalSlice,
+  periodFrames: number,
+  phaseStep: number,
+  needHalf: boolean,
+): CombStats {
   const steps = Math.max(1, Math.ceil(periodFrames / phaseStep));
   const delta = periodFrames / steps;
-  let best: CombStats | null = null;
-  for (let index = 0; index < steps; index += 1) {
-    const stats = combAtPhase(slice, periodFrames, index * delta);
-    if (!best || stats.beatMean > best.beatMean) best = stats;
+  ensureFoldBuffers(steps);
+  const sums = foldSums;
+  for (let index = 0; index < steps; index += 1) sums[index] = 0;
+  const { values, start, end } = slice;
+  const last = end - 1;
+  const firstIndex = Math.ceil(start / delta);
+  const startPhase = firstIndex % steps;
+  let frame = firstIndex * delta;
+  let phaseIndex = startPhase;
+  let samples = 0;
+  for (; frame < end; frame += delta) {
+    let value = values[last]!;
+    if (frame < last) {
+      const index = frame | 0;
+      const left = values[index]!;
+      value = left + (values[index + 1]! - left) * (frame - index);
+    }
+    sums[phaseIndex] += value;
+    phaseIndex += 1;
+    if (phaseIndex === steps) phaseIndex = 0;
+    samples += 1;
   }
-  return best ?? combAtPhase(slice, periodFrames, 0);
+  const best = bestPhaseIndex(sums, steps, samples, startPhase);
+  return combAtPhase(slice, periodFrames, best * delta, needHalf);
 }
 
 function wrapPhase(phase: number, periodFrames: number): number {
@@ -150,14 +258,14 @@ function refinePhase(
   const p0 = wrapPhase(phaseFrames - step, periodFrames);
   const p1 = wrapPhase(phaseFrames, periodFrames);
   const p2 = wrapPhase(phaseFrames + step, periodFrames);
-  const c0 = combAtPhase(slice, periodFrames, p0).beatMean;
-  const c1 = combAtPhase(slice, periodFrames, p1).beatMean;
-  const c2 = combAtPhase(slice, periodFrames, p2).beatMean;
+  const c0 = combAtPhase(slice, periodFrames, p0, false).beatMean;
+  const c1 = combAtPhase(slice, periodFrames, p1, false).beatMean;
+  const c2 = combAtPhase(slice, periodFrames, p2, false).beatMean;
   const denominator = c0 - 2 * c1 + c2;
   let delta = denominator < -1e-9 ? (0.5 * (c0 - c2)) / denominator : 0;
   delta = clamp(delta, -1, 1) * step;
   const refined = wrapPhase(phaseFrames + delta, periodFrames);
-  return { phaseFrames: refined, stats: combAtPhase(slice, periodFrames, refined) };
+  return { phaseFrames: refined, stats: combAtPhase(slice, periodFrames, refined, false) };
 }
 
 function alternationFactor(stats: CombStats): number {
@@ -187,9 +295,22 @@ function meanOfRange(values: Float32Array, start: number, end: number): number {
   return end > start ? sum / (end - start) : 0;
 }
 
+function evaluatePeriodCandidate(
+  slice: SignalSlice,
+  period: number,
+  phaseStep: number,
+): TempoCandidate | null {
+  if (!(period > 0)) return null;
+  const bpm = (slice.frameRate * 60) / period;
+  if (bpm < MIN_BPM || bpm > MAX_BPM) return null;
+  const stats = bestPhaseForPeriod(slice, period, phaseStep, bpm * 2 <= MAX_BPM);
+  if (stats.count < 2) return null;
+  return { bpm, period, stats, score: tempoScore(stats, bpm) };
+}
+
 function evaluateBpmCandidate(slice: SignalSlice, bpm: number, phaseStep: number): TempoCandidate {
   const period = (slice.frameRate * 60) / bpm;
-  const stats = bestPhaseForPeriod(slice, period, phaseStep);
+  const stats = bestPhaseForPeriod(slice, period, phaseStep, false);
   return { bpm, period, stats, score: stats.beatMean * alternationFactor(stats) };
 }
 
@@ -245,7 +366,7 @@ export function* refineBpmAndPhaseGenerator(
     refinedBpm = best2.bpm;
   }
   const period = (slice.frameRate * 60) / refinedBpm;
-  const stats = bestPhaseForPeriod(slice, period, 1);
+  const stats = bestPhaseForPeriod(slice, period, 1, false);
   yield;
   const refined = refinePhase(slice, period, stats.phaseFrames, 0.5);
   return { bpm: refinedBpm, periodFrames: period, phaseFrames: refined.phaseFrames, stats: refined.stats };
@@ -258,6 +379,10 @@ interface EstimateContext {
   end: number;
   n: number;
   meanEnv: number;
+  acStart: number;
+  acEnd: number;
+  acN: number;
+  acMean: number;
   minLag: number;
   maxLag: number;
   scratch: TempoScratch;
@@ -284,6 +409,24 @@ interface CandidateEvaluation {
   autocorrPeak: number;
 }
 
+interface AcRange {
+  acStart: number;
+  acEnd: number;
+  acMean: number;
+}
+
+function chooseAcRange(input: EstimateRangeInput, start: number, end: number, meanEnv: number): AcRange {
+  const n = end - start;
+  const maxAcFrames = Math.max(16, Math.round(input.frameRate * MAX_AC_SECONDS));
+  if (n <= maxAcFrames) return { acStart: start, acEnd: end, acMean: meanEnv };
+  const candidates = [start + Math.floor((n - maxAcFrames) / 2), start, end - maxAcFrames];
+  for (const acStart of candidates) {
+    const acMean = meanOfRange(input.values, acStart, acStart + maxAcFrames);
+    if (acMean >= 1e-5) return { acStart, acEnd: acStart + maxAcFrames, acMean };
+  }
+  return { acStart: candidates[0]!, acEnd: candidates[0]! + maxAcFrames, acMean: 0 };
+}
+
 function prepareEstimateContext(input: EstimateRangeInput): EstimateContext | null {
   const start = Math.max(0, Math.floor(input.startFrame));
   const end = Math.min(input.values.length, Math.ceil(input.endFrame));
@@ -294,9 +437,12 @@ function prepareEstimateContext(input: EstimateRangeInput): EstimateContext | nu
   const minLag = Math.max(1, Math.floor((input.frameRate * 60) / MAX_BPM));
   const maxLag = Math.min(n - 1, Math.round((input.frameRate * 60) / MIN_BPM * 2.5));
   if (maxLag < minLag) return null;
+  const { acStart, acEnd, acMean } = chooseAcRange(input, start, end, meanEnv);
+  const acN = acEnd - acStart;
   const scratch = input.scratch ?? createScratch();
   if (scratch.ac.length < maxLag + 1) scratch.ac = new Float32Array(maxLag + 1);
   if (scratch.scores.length < maxLag + 1) scratch.scores = new Float32Array(maxLag + 1);
+  if (scratch.prefix.length < acN + 1) scratch.prefix = new Float64Array(Math.max(acN + 1, 2048));
   return {
     values: input.values,
     frameRate: input.frameRate,
@@ -304,6 +450,10 @@ function prepareEstimateContext(input: EstimateRangeInput): EstimateContext | nu
     end,
     n,
     meanEnv,
+    acStart,
+    acEnd,
+    acN,
+    acMean,
     minLag,
     maxLag,
     scratch,
@@ -423,6 +573,23 @@ function selectionWindow(start: number, end: number, frameRate: number): Selecti
   return { start: windowStart, end: Math.min(end, windowStart + length) };
 }
 
+function refinePeriodCandidate(
+  evaluated: Array<TempoCandidate | null>,
+  bestIndex: number,
+  slice: SignalSlice,
+  phaseStep: number,
+): TempoCandidate | null {
+  if (bestIndex <= 0 || bestIndex >= evaluated.length - 1) return null;
+  const left = evaluated[bestIndex - 1];
+  const center = evaluated[bestIndex];
+  const right = evaluated[bestIndex + 1];
+  if (!left || !center || !right) return null;
+  const denominator = left.score - 2 * center.score + right.score;
+  if (denominator >= -1e-9) return null;
+  const delta = clamp((0.5 * (left.score - right.score)) / denominator, -1, 1) * COARSE_PERIOD_STEP;
+  return evaluatePeriodCandidate(slice, center.period + delta, phaseStep);
+}
+
 function evaluateTempoCandidate(
   context: EstimateContext,
   lag: number,
@@ -437,31 +604,32 @@ function evaluateTempoCandidate(
     end: selection.end,
     meanEnv: context.meanEnv,
   };
-  let bestPeriod = period;
-  let bestBpm = (context.frameRate * 60) / period;
-  let bestStats: CombStats | null = null;
+  const coarse = phaseStep >= 1;
+  const offsets = coarse ? COARSE_PERIOD_OFFSETS : FINE_PERIOD_OFFSETS;
+  const evaluated: Array<TempoCandidate | null> = [];
+  for (let index = 0; index < offsets.length; index += 1) {
+    evaluated.push(evaluatePeriodCandidate(selectionSlice, period + (offsets[index] ?? 0), phaseStep));
+  }
+  let bestIndex = -1;
   let bestScore = -Infinity;
-  for (let step = -5; step <= 5; step += 1) {
-    const candidatePeriod = period + step * 0.06;
-    if (candidatePeriod <= 0) continue;
-    const bpm = (context.frameRate * 60) / candidatePeriod;
-    if (bpm < MIN_BPM || bpm > MAX_BPM) continue;
-    const stats = bestPhaseForPeriod(selectionSlice, candidatePeriod, phaseStep);
-    if (stats.count < 2) continue;
-    const score = tempoScore(stats, bpm);
-    if (score > bestScore) {
-      bestScore = score;
-      bestPeriod = candidatePeriod;
-      bestBpm = bpm;
-      bestStats = stats;
+  for (let index = 0; index < evaluated.length; index += 1) {
+    const candidate = evaluated[index];
+    if (candidate && candidate.score > bestScore) {
+      bestScore = candidate.score;
+      bestIndex = index;
     }
   }
-  if (!bestStats) return null;
+  if (bestIndex < 0) return null;
+  let best = evaluated[bestIndex]!;
+  if (coarse) {
+    const refined = refinePeriodCandidate(evaluated, bestIndex, selectionSlice, phaseStep);
+    if (refined) best = refined;
+  }
   return {
-    bpm: bestBpm,
-    periodFrames: bestPeriod,
-    stats: bestStats,
-    score: bestScore,
+    bpm: best.bpm,
+    periodFrames: best.period,
+    stats: best.stats,
+    score: best.score,
     autocorrPeak: context.ac[lag] ?? 0,
   };
 }
@@ -512,7 +680,8 @@ export function* estimateRangeGenerator(
 ): Generator<void, TempoEstimate | null, void> {
   const context = prepareEstimateContext(input);
   if (!context) return null;
-  yield* autocorrelationGenerator(sliceFromContext(context), context.maxLag, context.ac, context.scratch);
+  fillCentered(context);
+  yield* autocorrelateCentered(context.scratch.centered, context.acN, context.maxLag, context.scratch);
   const { lowLag, highLag } = candidateLagRange(context);
   fillTempoScores(context);
   const candidates = selectCandidatePeaks(context, lowLag, highLag);
@@ -530,14 +699,71 @@ export function* estimateRangeGenerator(
     }
   }
   if (!best) return null;
-  if (!passesTempoThresholds(best.autocorrPeak, best.stats.prominence, context.n)) return null;
+  if (!passesTempoThresholds(best.autocorrPeak, best.stats.prominence, context.acN)) return null;
   let estimate = toTempoEstimate(best, context.frameRate);
   if (context.options.refineBpm) {
     const refined = yield* refineBpmAndPhaseGenerator(sliceFromContext(context), best.bpm);
     estimate = applyRefinement(estimate, refined, context.frameRate);
-    if (!passesTempoThresholds(estimate.autocorrPeak, estimate.prominence, context.n)) return null;
+    if (!passesTempoThresholds(estimate.autocorrPeak, estimate.prominence, context.acN)) return null;
   }
   return estimate;
+}
+
+function localAutocorrelationPeak(slice: SignalSlice, period: number, scratch: TempoScratch): number {
+  const { values, start, end, meanEnv } = slice;
+  const n = end - start;
+  if (n <= 2) return 0;
+  if (scratch.centered.length < n) scratch.centered = new Float32Array(Math.max(n, 4096));
+  if (scratch.prefix.length < n + 1) scratch.prefix = new Float64Array(Math.max(n + 1, 2048));
+  const y = scratch.centered;
+  const prefix = scratch.prefix;
+  prefix[0] = 0;
+  let total = 0;
+  for (let index = 0; index < n; index += 1) {
+    const value = (values[start + index] ?? 0) - meanEnv;
+    y[index] = value;
+    total += value * value;
+    prefix[index + 1] = total;
+  }
+  if (total <= 1e-12) return 0;
+  const centerLag = Math.round(period);
+  const lowLag = Math.max(1, centerLag - 1);
+  const highLag = Math.min(n - 1, centerLag + 1);
+  let peak = 0;
+  for (let lag = lowLag; lag <= highLag; lag += 1) {
+    const sum = correlateLag(y, n, lag);
+    const left = total - prefix[lag]!;
+    const right = prefix[n - lag]!;
+    const normalized = sum / Math.sqrt(Math.max(1e-12, left * right));
+    if (normalized > peak) peak = normalized;
+  }
+  return peak;
+}
+
+export function probeTempoRange(input: ProbeRangeInput): TempoProbe | null {
+  const start = Math.max(0, Math.floor(input.startFrame));
+  const end = Math.min(input.values.length, Math.ceil(input.endFrame));
+  const n = end - start;
+  if (n < Math.max(8, Math.floor(input.frameRate * 0.8))) return null;
+  if (!(input.bpm > 0)) return null;
+  const meanEnv = meanOfRange(input.values, start, end);
+  if (meanEnv < 1e-5) return null;
+  const period = (input.frameRate * 60) / input.bpm;
+  const slice: SignalSlice = { values: input.values, frameRate: input.frameRate, start, end, meanEnv };
+  const needHalf = input.bpm * 2 <= MAX_BPM;
+  const stats = bestPhaseForPeriod(slice, period, PROBE_PHASE_STEP, needHalf);
+  if (stats.count < 2) return null;
+  const scratch = input.scratch ?? createScratch();
+  const autocorrPeak = localAutocorrelationPeak(slice, period, scratch);
+  return {
+    bpm: input.bpm,
+    prominence: stats.prominence,
+    autocorrPeak,
+    beatMean: stats.beatMean,
+    alternation: alternationFactor(stats),
+    halfBeat: halfBeatFactor(stats, input.bpm),
+    beatCount: stats.count,
+  };
 }
 
 export function estimateTempoInRange(
