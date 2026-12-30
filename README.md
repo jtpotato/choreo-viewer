@@ -18,9 +18,10 @@ bun lint
 bun test
 bunx tsc --noEmit
 bun run build
+bun run sim
 ```
 
-`bun lint` uses Bun's built-in linter configured by `bunfig.toml` and the local comment/complexity rules in `lint/plugin.js`. See `lint/README.md` for the rule list and thresholds.
+`bun lint` uses Bun's built-in linter configured by `bunfig.toml` and the local comment/complexity rules in `lint/plugin.js`. See `lint/README.md` for the rule list and thresholds. `bun test` runs seeded property/invariant simulations for pure logic under `src/lib/*.test.ts`; example-pinning unit tests are avoided. `bun run sim` runs the deterministic browser simulation suite against the static export (see `sim/README.md`).
 
 ## Build and deploy
 
@@ -49,4 +50,5 @@ The app ships a web app manifest, touch icon, and standalone display metadata un
 - Next.js App Router with static export
 - React and strict TypeScript
 - Bun package management and built-in linter
+- Deterministic browser simulation (`bun run sim`) and seeded property/invariant tests (`bun test`) instead of example-pinning unit tests
 - No backend, API routes, analytics, or media uploads; song search and lyrics are fetched directly from LRCLIB in the browser
