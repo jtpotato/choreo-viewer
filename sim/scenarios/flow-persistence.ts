@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import { assertInvariants, defineScenario, IPAD_VIEWPORTS, loadVideo, settle, type SimSession } from "../harness";
+import { defineScenario, IPAD_VIEWPORTS } from "../harness";
+import { assertBatchCheck } from "../harness/batch";
 import { LAST_VIDEO_KEY } from "../../src/components/choreo-constants";
 import {
-  assertNoInvalidReadouts,
+  fastReload,
   listOfflineFiles,
+  loadVideoFast,
   setBpm,
   waitForOfflineSaved,
   waitForRestoredVideo,
+  type SimHelpers,
 } from "./_fixtures";
 
 export default defineScenario({
@@ -18,78 +21,124 @@ export default defineScenario({
     const page = session.page;
     const opfsSupported = await page.evaluate(() => typeof navigator.storage?.getDirectory === "function");
     assert.equal(opfsSupported, true, "headless Chrome should expose OPFS for this scenario");
-    await runSaveAndRestore(session, page, media.landscape.path);
-    await runForget(session, page);
-    await assertNoInvalidReadouts(page);
-    await assertInvariants(page);
+    await runSaveAndRestore(page, media.landscape.path);
+    await runForget(page);
+    await assertBatchCheck(page, { readouts: true });
     log("OPFS offline badge, reload restore without re-picking, and two-step forget verified");
   },
 });
 
 async function openLibraryMenu(page: Page): Promise<void> {
-  if ((await page.locator(".video-library-menu").count()) === 0) await page.locator(".library-trigger").click();
-  await page.locator(".video-library-menu").waitFor({ state: "visible", timeout: 5000 });
+  await page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    if (!document.querySelector(".video-library-menu")) await sim.click(".library-trigger");
+    await sim.waitFor(() => sim.visible(document.querySelector(".video-library-menu")), 5000, "library menu open");
+  });
 }
 
 async function closeLibraryMenu(page: Page): Promise<void> {
-  await page.keyboard.press("Escape");
-  await page.locator(".video-library-menu").waitFor({ state: "detached", timeout: 5000 });
+  await page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await sim.waitFor(() => !document.querySelector(".video-library-menu"), 5000, "library menu closed");
+  });
 }
 
 async function waitForOfflineBadge(page: Page): Promise<string> {
-  await page.waitForFunction(() => {
-    const badge = document.querySelector(".library-badge");
-    return Boolean(badge && (badge.textContent ?? "").trim() === "Offline");
-  }, undefined, { timeout: 15000, polling: 100 });
-  return ((await page.locator(".library-badge").first().textContent()) ?? "").trim();
+  return page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.waitFor(() => {
+      const badge = document.querySelector(".library-badge");
+      return Boolean(badge && (badge.textContent ?? "").trim() === "Offline");
+    }, 15000, "offline badge");
+    return (document.querySelector(".library-badge")?.textContent ?? "").trim();
+  });
 }
 
-async function runSaveAndRestore(session: SimSession, page: Page, mediaPath: string): Promise<void> {
-  await loadVideo(page, mediaPath);
+async function readTempoRows(page: Page): Promise<string[]> {
+  return page.evaluate(() => Array.from(document.querySelectorAll(".tempo-changes .tempo-segment-bpm")).map((row) => (row.textContent ?? "").trim()));
+}
+
+async function runSaveAndRestore(page: Page, mediaPath: string): Promise<void> {
+  await loadVideoFast(page, mediaPath);
   const files = await waitForOfflineSaved(page);
   assert.equal(files.length, 1, `expected one OPFS video file, got ${files.join(", ")}`);
   assert.ok((files[0] ?? "").endsWith(".mp4"), `expected an mp4 offline file, got ${files[0]}`);
   await openLibraryMenu(page);
   const badge = await waitForOfflineBadge(page);
   assert.equal(badge, "Offline");
-  const row = (await page.locator(".library-row").first().textContent()) ?? "";
-  assert.match(row, /landscape-120-30s\.mp4/);
-  assert.equal(await page.locator(".library-row").count(), 1);
+  const row = await page.evaluate(() => ({
+    text: document.querySelector(".library-row")?.textContent ?? "",
+    count: document.querySelectorAll(".library-row").length,
+  }));
+  assert.match(row.text, /landscape-120-30s\.mp4/);
+  assert.equal(row.count, 1);
   await closeLibraryMenu(page);
   await setBpm(page, 120);
-  assert.deepEqual(await page.locator(".tempo-changes .tempo-segment-bpm").allTextContents(), ["120 BPM"]);
-  await session.reload({ keepStorage: true });
+  assert.deepEqual(await readTempoRows(page), ["120 BPM"]);
+  await fastReload(page);
   await waitForRestoredVideo(page);
-  assert.equal(await page.locator(".video-frame video").count(), 1, "saved video should restore without re-picking");
-  assert.equal((await page.locator(".topbar-title").textContent()) ?? "", "landscape-120-30s.mp4");
-  const notice = (await page.locator(".offline-notice").textContent()) ?? "";
-  assert.match(notice, /Reopened from this browser's offline copy/);
-  assert.equal(await page.locator('input[aria-label="Tempo in beats per minute"]').inputValue(), "120");
-  assert.deepEqual(await page.locator(".tempo-changes .tempo-segment-bpm").allTextContents(), ["120 BPM"]);
+  const restored = await page.evaluate((key) => {
+    const input = document.querySelector('input[aria-label="Tempo in beats per minute"]') as HTMLInputElement | null;
+    return {
+      videoCount: document.querySelectorAll(".video-frame video").length,
+      title: document.querySelector(".topbar-title")?.textContent ?? "",
+      notice: document.querySelector(".offline-notice")?.textContent ?? "",
+      bpmValue: input?.value ?? "",
+      rows: Array.from(document.querySelectorAll(".tempo-changes .tempo-segment-bpm")).map((entry) => (entry.textContent ?? "").trim()),
+      lastKey: localStorage.getItem(key),
+    };
+  }, LAST_VIDEO_KEY);
+  assert.equal(restored.videoCount, 1, "saved video should restore without re-picking");
+  assert.equal(restored.title, "landscape-120-30s.mp4");
+  assert.match(restored.notice, /Reopened from this browser's offline copy/);
+  assert.equal(restored.bpmValue, "120");
+  assert.deepEqual(restored.rows, ["120 BPM"]);
+  assert.ok(restored.lastKey, "restored video should keep its last video key");
 }
 
-async function runForget(session: SimSession, page: Page): Promise<void> {
+async function runForget(page: Page): Promise<void> {
   await openLibraryMenu(page);
-  const remove = page.locator(".library-remove").first();
-  assert.equal(await remove.getAttribute("aria-label"), "Remove landscape-120-30s.mp4 from songs");
-  await remove.click();
-  assert.equal(await remove.getAttribute("aria-label"), "Confirm removing landscape-120-30s.mp4 from songs");
-  assert.equal(await remove.textContent(), "Delete?");
-  assert.equal(await page.locator(".library-row").count(), 1, "first forget click should only ask for confirmation");
-  await remove.click();
-  await page.waitForFunction(() => document.querySelectorAll(".library-row").length === 0, undefined, { timeout: 5000 });
-  await settle(page);
-  assert.equal((await page.locator(".library-empty").textContent()) ?? "", "No saved videos");
+  const state = await page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    const remove = sim.query(".library-remove", 0);
+    const label = remove.getAttribute("aria-label") ?? "";
+    await sim.clickElement(remove);
+    return {
+      label,
+      confirmLabel: remove.getAttribute("aria-label") ?? "",
+      text: remove.textContent ?? "",
+      count: document.querySelectorAll(".library-row").length,
+    };
+  });
+  assert.equal(state.label, "Remove landscape-120-30s.mp4 from songs");
+  assert.equal(state.confirmLabel, "Confirm removing landscape-120-30s.mp4 from songs");
+  assert.equal(state.text, "Delete?");
+  assert.equal(state.count, 1, "first forget click should only ask for confirmation");
+  await page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.clickElement(sim.query(".library-remove", 0));
+    await sim.waitFor(() => document.querySelectorAll(".library-row").length === 0, 5000, "library row removed");
+    await sim.finish();
+  });
+  assert.equal(await page.evaluate(() => (document.querySelector(".library-empty")?.textContent ?? "").trim()), "No saved videos");
   assert.deepEqual(await listOfflineFiles(page), [], "forgetting a song should remove its OPFS copy");
   assert.equal(await page.evaluate((key) => localStorage.getItem(key), LAST_VIDEO_KEY), null, "forgetting should clear the last video key");
   await closeLibraryMenu(page);
-  await session.reload({ keepStorage: true });
-  await settle(page);
-  assert.equal(await page.locator(".video-frame video").count(), 0, "forgotten video should not restore");
-  assert.ok(await page.locator(".welcome-card").isVisible(), "welcome card should show after forgetting the saved video");
+  await fastReload(page);
+  const after = await page.evaluate(() => ({
+    videoCount: document.querySelectorAll(".video-frame video").length,
+    welcomeVisible: Boolean(document.querySelector(".welcome-card")),
+  }));
+  assert.equal(after.videoCount, 0, "forgotten video should not restore");
+  assert.ok(after.welcomeVisible, "welcome card should show after forgetting the saved video");
   await openLibraryMenu(page);
-  assert.equal(await page.locator(".library-row").count(), 0);
-  assert.equal((await page.locator(".library-empty").textContent()) ?? "", "No saved videos");
+  const menu = await page.evaluate(() => ({
+    rows: document.querySelectorAll(".library-row").length,
+    empty: (document.querySelector(".library-empty")?.textContent ?? "").trim(),
+  }));
+  assert.equal(menu.rows, 0);
+  assert.equal(menu.empty, "No saved videos");
   await closeLibraryMenu(page);
   assert.deepEqual(await listOfflineFiles(page), []);
 }

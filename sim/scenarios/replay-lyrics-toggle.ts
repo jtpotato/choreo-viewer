@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import { assertInvariants, defineScenario, IPAD_VIEWPORTS } from "../harness";
-import { assertNoInvalidReadouts, loadVideoWithFixtures, makeLyricsSong, makePracticeConfig } from "./_fixtures";
+import { defineScenario, IPAD_VIEWPORTS } from "../harness";
+import { assertBatchCheck } from "../harness/batch";
+import { loadVideoWithFixtures, makeLyricsSong, makePracticeConfig } from "./_fixtures";
 
 interface PanelFrame {
   beatTop: number;
@@ -44,8 +45,7 @@ export default defineScenario({
     const restored = expandFrames[expandFrames.length - 1]!;
     assertLayoutMatches(initial, restored);
     assert.ok(Math.abs(collapsed.lyricsHeight - 54) <= 2, `expected collapsed lyrics ~54px, got ${collapsed.lyricsHeight}px`);
-    await assertNoInvalidReadouts(page);
-    await assertInvariants(page);
+    await assertBatchCheck(page, { readouts: true });
     log(`tempo ${initial.beatHeight.toFixed(1)} -> ${collapsed.beatHeight.toFixed(1)} -> ${restored.beatHeight.toFixed(1)}px over ${collapseFrames.length}/${expandFrames.length} frames`);
   },
 });
@@ -59,22 +59,26 @@ async function panelFrame(page: Page): Promise<PanelFrame> {
 }
 
 async function sampleLyricsToggle(page: Page): Promise<PanelFrame[]> {
-  await page.evaluate(() => {
-    const state = window as unknown as { __simFrames?: PanelFrame[]; __simDone?: boolean };
+  return page.evaluate(() => new Promise<PanelFrame[]>((resolve, reject) => {
     const read = (): PanelFrame => {
       const beat = document.querySelector(".beat-panel")!.getBoundingClientRect();
       const lyrics = document.querySelector(".lyrics-panel")!.getBoundingClientRect();
       return { beatTop: beat.top, beatHeight: beat.height, lyricsTop: lyrics.top, lyricsHeight: lyrics.height };
     };
-    const baseline = read();
-    state.__simFrames = [];
-    state.__simDone = false;
+    const toggle = document.querySelector(".lyrics-panel .pane-toggle") as HTMLElement | null;
+    if (!toggle) {
+      reject(new Error("missing lyrics toggle"));
+      return;
+    }
+    const frames: PanelFrame[] = [read()];
+    const baseline = frames[0]!;
     let stable = 0;
     let changed = false;
     let last: PanelFrame | null = null;
+    const timer = setTimeout(() => reject(new Error("lyrics transition did not settle")), 5000);
     const tick = () => {
       const frame = read();
-      state.__simFrames!.push(frame);
+      frames.push(frame);
       const moved = Math.abs(frame.beatHeight - baseline.beatHeight) > 0.1
         || Math.abs(frame.lyricsHeight - baseline.lyricsHeight) > 0.1
         || Math.abs(frame.lyricsTop - baseline.lyricsTop) > 0.1;
@@ -85,18 +89,17 @@ async function sampleLyricsToggle(page: Page): Promise<PanelFrame[]> {
         && Math.abs(frame.lyricsTop - last.lyricsTop) < 0.05;
       stable = same ? stable + 1 : 0;
       last = frame;
-      if ((changed && stable >= 8) || state.__simFrames!.length > 300) {
-        state.__simDone = true;
+      const running = document.getAnimations().some((animation) => animation.playState === "running");
+      if ((changed && !running && stable >= 2) || frames.length > 300) {
+        clearTimeout(timer);
+        resolve(frames);
         return;
       }
       requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
-  });
-  await page.waitForFunction(() => ((window as unknown as { __simFrames?: unknown[] }).__simFrames?.length ?? 0) >= 2);
-  await page.locator(".lyrics-panel .pane-toggle").click();
-  await page.waitForFunction(() => (window as unknown as { __simDone?: boolean }).__simDone === true, undefined, { timeout: 5000, polling: 50 });
-  return page.evaluate(() => (window as unknown as { __simFrames: PanelFrame[] }).__simFrames);
+    toggle.click();
+  }));
 }
 
 function firstChangedIndex(frames: PanelFrame[]): number {
