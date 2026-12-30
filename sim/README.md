@@ -5,7 +5,7 @@
 ## Requirements
 
 - Bun 1.5+
-- Chrome: resolution order is `CHROME_PATH`, `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, then the Playwright cache (`~/Library/Caches/ms-playwright/chromium-*/...`). If none exists, the harness throws a clear error.
+- Chrome: resolution order is `CHROME_PATH` (always wins), then the Playwright-cached headless shell (`~/Library/Caches/ms-playwright/chromium_headless_shell-*/.../chrome-headless-shell`), then `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, then the Playwright-cached full Chromium (`~/Library/Caches/ms-playwright/chromium-*/...`). If none exists, the harness throws a clear error.
 - `ffmpeg` for synthetic media: `/opt/homebrew/bin/ffmpeg` first, then `ffmpeg` on `PATH`. Media is cached in `sim/.media/` (gitignored), so ffmpeg is only needed on the first run or after clearing that directory.
 - The app must be built (`bun run build` writes `out/`). `bun run sim` builds automatically when `out/index.html` is missing or when `--build` is passed.
 
@@ -18,10 +18,18 @@ bun run sim -- --filter=detect   # substring match on scenario name or tags
 bun run sim -- --seed=7          # override scenario seeds with a single seed
 bun run sim -- --json            # print the report JSON to stdout
 bun run sim -- --build           # force `bun run build` first
+bun run sim -- --concurrency=4   # worker processes (default: min(availableParallelism, tasks))
 bun run sim:media                # generate/refresh sim/.media/ clips only
 ```
 
-Each run prints one `PASS`/`FAIL` line per scenario/viewport/seed, writes `sim/.out/report.json`, saves screenshots to `sim/.out/<scenario>/<name>.png`, and exits non-zero if any scenario fails.
+Each run prints one `PASS`/`FAIL` line per scenario/viewport/seed in original task order, writes `sim/.out/report.json` with results in that same order, saves screenshots to `sim/.out/<scenario>/<name>.png`, and exits non-zero if any scenario fails.
+
+### Parallel runner
+
+- Tasks are every scenario × viewport × seed combination after `--filter`/`--seed`. The default worker count is `min(os.availableParallelism(), taskCount)`; `--concurrency=<n>` overrides it (positive integer), and the effective count is capped at the number of tasks. `--concurrency=1` runs every task in the main process.
+- With more than one worker, `sim/run.ts` spawns `bun sim/harness/worker.ts` child processes and exchanges JSON lines over stdin/stdout (`task`/`shutdown` in, `ready`/`result` out). Each worker owns its static server on an ephemeral port and keeps one Chromium browser warm, opening a fresh browser context per task. A worker that fails to spawn or exits mid-task marks its in-flight and queued tasks failed with its stderr tail.
+- Workers pull tasks dynamically from a shared queue. When a previous `sim/.out/report.json` exists, the queue is ordered longest-first using each task's recorded `scenario|viewport|seed` duration (tasks without history inherit the slowest recorded duration); otherwise discovery order is used. Dispatch order never changes result order.
+- Results are buffered by original task index and printed as soon as the next index is available, and `report.json` is written once at the end, so output and report order are deterministic regardless of completion order.
 
 ## Adding a scenario
 
@@ -50,7 +58,7 @@ export default defineScenario({
 - Scenario names must be unique.
 - `run` throws or asserts to fail.
 - Defaults when omitted: `viewports` is `[1024x768]`; `seeds` is `[1]` unless `--seed` overrides it.
-- `session.reload({ keepStorage: true })` reloads without clearing storage; the default clears localStorage, sessionStorage, and IndexedDB first.
+- `session.reload({ keepStorage: true })` reloads without clearing storage; the default clears localStorage, sessionStorage, and IndexedDB first (OPFS is never cleared by reload). Reload waits for `domcontentloaded` plus app hydration (`.app-shell` with React props), not `networkidle`, and does not wait for in-flight `blob:` media requests.
 - `session.screenshot(name)` writes `sim/.out/<scenario>/<name>.png` and returns the path.
 - `--filter` matches scenario names and tags by substring.
 
