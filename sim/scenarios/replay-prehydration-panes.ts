@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import type { Page, Route } from "playwright-core";
-import { assertInvariants, defineScenario, IPAD_VIEWPORTS, loadVideo, settle, waitForAppReady, type ScenarioContext } from "../harness";
+import { defineScenario, IPAD_VIEWPORTS, waitForAppReady, type ScenarioContext } from "../harness";
+import { assertBatchCheck } from "../harness/batch";
 import {
-  assertNoInvalidReadouts,
+  loadVideoFast,
   makePracticeConfig,
   readLastVideoKey,
   seedPanes,
@@ -10,6 +11,7 @@ import {
   waitForOfflineSaved,
   waitForRestoredVideo,
   type Rect,
+  type SimHelpers,
 } from "./_fixtures";
 
 interface RailSnapshot {
@@ -39,7 +41,7 @@ export default defineScenario({
 async function runPrehydrationReplay(ctx: ScenarioContext): Promise<void> {
   const { session, media, log } = ctx;
   const page = session.page;
-  await loadVideo(page, media.landscape.path);
+  await loadVideoFast(page, media.landscape.path);
   await waitForOfflineSaved(page);
   const key = await readLastVideoKey(page);
   await seedVideoConfig(page, key, makePracticeConfig({
@@ -62,22 +64,27 @@ async function runPrehydrationReplay(ctx: ScenarioContext): Promise<void> {
   release();
   await waitForAppReady(page);
   await waitForRestoredVideo(page);
-  await settle(page);
   await page.unroute("**/*.js", handler);
   const post = await railSnapshot(page);
   assertPreHydrationRail(pre, post);
-  await assertNoInvalidReadouts(page);
-  await assertInvariants(page);
+  await assertBatchCheck(page, { readouts: true });
   log(`pre-hydration tempo ${pre.beat?.height}px / lyrics ${pre.lyrics?.height}px matched post-hydration ${post.beat?.height}px / ${post.lyrics?.height}px`);
 }
 
 async function waitForPreHydrationMarkup(page: Page): Promise<void> {
-  await page.waitForFunction(() => {
-    const shell = document.querySelector(".app-shell");
-    const tools = document.querySelector(".tools-column");
-    return Boolean(shell && tools && getComputedStyle(tools).display === "flex" && document.styleSheets.length > 0);
-  }, undefined, { timeout: 10000 });
-  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.waitFor(() => {
+      const shell = document.querySelector(".app-shell");
+      const tools = document.querySelector(".tools-column");
+      return Boolean(shell && tools && getComputedStyle(tools).display === "flex" && document.styleSheets.length > 0);
+    }, 10000, "pre-hydration markup");
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
+  });
 }
 
 async function railSnapshot(page: Page): Promise<RailSnapshot> {

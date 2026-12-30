@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Page } from "playwright-core";
-import { loadVideo, settle } from "../harness";
-import { LAST_VIDEO_KEY } from "../../src/components/choreo-constants";
 import { formatTime } from "../../src/lib/format-time";
 import type { SongCandidate } from "../../src/lib/lyrics-types";
 import { lyricsStorageKey } from "../../src/lib/lyrics-store";
 import { PANE_IDS, PANE_STATE_KEY, type PaneId, type PanePrefs } from "../../src/lib/pane-store";
 import { buildBeatTimes, buildUniformBeatTimes, getBarTimes } from "../../src/lib/tempo-map";
 import { DEFAULT_CONFIG, type Meter, type PracticeConfig, type SavedLoop, type TempoSegment } from "../../src/lib/types";
+import { LAST_VIDEO_KEY } from "../../src/components/choreo-constants";
 
 export interface PracticeConfigInput {
   durationSeconds: number;
@@ -26,7 +26,6 @@ export interface PracticeConfigInput {
 export interface VideoFixtureOptions {
   config?: PracticeConfig;
   song?: SongCandidate | null;
-  reselect?: boolean;
 }
 
 export interface PaneBodyReport {
@@ -35,6 +34,7 @@ export interface PaneBodyReport {
   expanded: string | null;
   visibility: string;
   focusBlocked: boolean;
+  toggleExpanded: string | null;
 }
 
 export interface Rect {
@@ -46,9 +46,26 @@ export interface Rect {
   height: number;
 }
 
+export interface SimHelpers {
+  microtask(): Promise<void>;
+  finishAnimations(): void;
+  finish(): Promise<void>;
+  visible(el: Element | null): boolean;
+  waitFor(predicate: () => boolean, timeoutMs: number, label: string): Promise<void>;
+  query(selector: string, index?: number): HTMLElement;
+  clickElement(el: HTMLElement): Promise<void>;
+  click(selector: string, index?: number): Promise<HTMLElement>;
+  setValue(selector: string, value: string): Promise<HTMLInputElement>;
+  pressEnter(selector: string): Promise<void>;
+  ensurePaneExpanded(pane: string): Promise<void>;
+  collapsePane(pane: string): Promise<void>;
+  seek(time: number, expectedLabel: string): Promise<void>;
+}
+
 export const TEMPO_CHANGE_FIXTURE = path.resolve(import.meta.dir, "../.out/fixtures/tempo-change-120-140-60s.mp4");
 
 const HOMEBREW_FFMPEG = "/opt/homebrew/bin/ffmpeg";
+const SAMPLE_SIZE = 64 * 1024;
 
 const ENCODE_ARGS = [
   "-c:v", "libx264",
@@ -86,6 +103,136 @@ const LYRIC_LINES = [
   "[00:25.00] Breathe and reset",
   "[00:27.00] One more time around",
 ].join("\n");
+
+const installedPages = new WeakSet<Page>();
+
+function fastHelpers(): void {
+  const scope = window as unknown as { __sim?: SimHelpers };
+  if (scope.__sim) return;
+  const microtask = async (): Promise<void> => {
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  const finishAnimations = (): void => {
+    for (const animation of document.getAnimations()) {
+      if (animation.playState !== "running") continue;
+      const endTime = animation.effect?.getComputedTiming().endTime;
+      if (typeof endTime !== "number" || !Number.isFinite(endTime)) continue;
+      try {
+        animation.finish();
+      } catch {
+        continue;
+      }
+    }
+  };
+  const visible = (el: Element | null): boolean => {
+    if (!el) return false;
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+    if (el.closest("[inert]") || el.closest('[aria-hidden="true"]')) return false;
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  };
+  const waitFor = async (predicate: () => boolean, timeoutMs: number, label: string): Promise<void> => {
+    await microtask();
+    if (predicate()) return;
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() <= deadline) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 2);
+      });
+      if (predicate()) return;
+    }
+    throw new Error(`timed out waiting for ${label}`);
+  };
+  const query = (selector: string, index = 0): HTMLElement => {
+    const element = document.querySelectorAll(selector)[index] as HTMLElement | undefined;
+    if (!element) throw new Error(`missing element ${selector}[${index}]`);
+    return element;
+  };
+  const clickElement = async (el: HTMLElement): Promise<void> => {
+    if ((el as HTMLButtonElement).disabled) throw new Error(`disabled element ${el.tagName.toLowerCase()}.${String(el.className).split(/\s+/)[0]}`);
+    el.click();
+    await microtask();
+  };
+  const click = async (selector: string, index = 0): Promise<HTMLElement> => {
+    const element = query(selector, index);
+    await clickElement(element);
+    return element;
+  };
+  const finish = async (): Promise<void> => {
+    finishAnimations();
+    await microtask();
+    finishAnimations();
+  };
+  const setValue = async (selector: string, value: string): Promise<HTMLInputElement> => {
+    const input = query(selector) as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    input.focus();
+    setter?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await microtask();
+    return input;
+  };
+  const pressEnter = async (selector: string): Promise<void> => {
+    const input = query(selector);
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await microtask();
+  };
+  const ensurePaneExpanded = async (pane: string): Promise<void> => {
+    const toggle = query(`.pane-toggle[data-pane="${pane}"]`);
+    if (toggle.getAttribute("aria-expanded") === "true") return;
+    await clickElement(toggle);
+    await waitFor(() => toggle.getAttribute("aria-expanded") === "true", 5000, `pane ${pane} expand`);
+    await finish();
+  };
+  const collapsePane = async (pane: string): Promise<void> => {
+    const toggle = query(`.pane-toggle[data-pane="${pane}"]`);
+    if (toggle.getAttribute("aria-expanded") === "false") return;
+    await clickElement(toggle);
+    await waitFor(() => toggle.getAttribute("aria-expanded") === "false", 5000, `pane ${pane} collapse`);
+    await finish();
+  };
+  const seek = async (time: number, expectedLabel: string): Promise<void> => {
+    const video = document.querySelector(".video-frame video") as HTMLVideoElement | null;
+    if (!video) throw new Error("missing video element");
+    video.currentTime = time;
+    await waitFor(() => {
+      const readout = document.querySelector(".timeline-current time")?.textContent ?? "";
+      return Math.abs(video.currentTime - time) < 0.2 && readout === expectedLabel;
+    }, 5000, `seek ${time}s`);
+  };
+  scope.__sim = { microtask, finishAnimations, finish, visible, waitFor, query, clickElement, click, setValue, pressEnter, ensurePaneExpanded, collapsePane, seek };
+}
+
+export async function ensureFastHelpers(page: Page): Promise<void> {
+  if (installedPages.has(page)) return;
+  await page.addInitScript(fastHelpers);
+  await page.evaluate(fastHelpers);
+  installedPages.add(page);
+}
+
+function identityKeyForMedia(filePath: string): string {
+  const stat = statSync(filePath);
+  const name = path.basename(filePath);
+  const size = stat.size;
+  const lastModified = Math.trunc(stat.mtimeMs);
+  const headLength = Math.min(SAMPLE_SIZE, size);
+  const tailStart = Math.max(0, size - SAMPLE_SIZE);
+  const tailLength = size - tailStart;
+  const head = Buffer.alloc(headLength);
+  const tail = Buffer.alloc(tailLength);
+  const fd = openSync(filePath, "r");
+  try {
+    readSync(fd, head, 0, headLength, 0);
+    readSync(fd, tail, 0, tailLength, tailStart);
+  } finally {
+    closeSync(fd);
+  }
+  const metadata = Buffer.from(`${name}:${size}:${lastModified}`);
+  const digest = createHash("sha256").update(head).update(tail).update(metadata).digest();
+  return `choreo-viewer:v1:${digest.subarray(0, 12).toString("hex")}`;
+}
 
 export function makePracticeConfig(input: PracticeConfigInput): PracticeConfig {
   const meter = input.meter ?? 4;
@@ -143,15 +290,21 @@ export async function seedPanes(page: Page, prefs: PanePrefs | null): Promise<vo
   }, { key: PANE_STATE_KEY, value: prefs });
 }
 
-export async function loadVideoWithFixtures(page: Page, mediaPath: string, options: VideoFixtureOptions = {}): Promise<string> {
-  await loadVideo(page, mediaPath);
-  const key = await readLastVideoKey(page);
-  await writeVideoStorage(page, key, options);
-  if (options.reselect !== false) await reselectVideo(page, mediaPath, options);
-  return key;
+export async function loadVideoFast(page: Page, filePath: string): Promise<void> {
+  await ensureFastHelpers(page);
+  await page.locator('input[type="file"]').setInputFiles(filePath);
+  await page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.waitFor(() => {
+      const video = document.querySelector(".video-frame video") as HTMLVideoElement | null;
+      return Boolean(video && video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0);
+    }, 15000, "video metadata");
+  });
 }
 
-async function writeVideoStorage(page: Page, key: string, options: VideoFixtureOptions): Promise<void> {
+export async function loadVideoWithFixtures(page: Page, mediaPath: string, options: VideoFixtureOptions = {}): Promise<string> {
+  await ensureFastHelpers(page);
+  const key = identityKeyForMedia(mediaPath);
   const config = options.config ?? null;
   const song = options.song ?? null;
   const lyricsKey = lyricsStorageKey(key);
@@ -159,37 +312,46 @@ async function writeVideoStorage(page: Page, key: string, options: VideoFixtureO
     if (configValue !== null) localStorage.setItem(configKey, JSON.stringify(configValue));
     if (songValue !== null) localStorage.setItem(songKey, JSON.stringify(songValue));
   }, { configKey: key, configValue: config, songKey: lyricsKey, songValue: song });
-}
-
-async function reselectVideo(page: Page, mediaPath: string, options: VideoFixtureOptions): Promise<void> {
-  await page.locator('input[type="file"]').setInputFiles(mediaPath);
+  await loadVideoFast(page, mediaPath);
   await waitForFixtureApplied(page, options);
-  await settle(page);
+  return key;
 }
 
 async function waitForFixtureApplied(page: Page, options: VideoFixtureOptions): Promise<void> {
   const config = options.config;
-  const expect = {
+  const expected = {
     bpm: config?.bpm !== null && config?.bpm !== undefined ? String(config.bpm) : null,
     rows: config ? (config.tempoMap.length > 0 ? config.tempoMap.length : config.bpm ? 1 : 0) : null,
     lyrics: Boolean(options.song),
     sections: config ? config.savedLoops.length : null,
     loop: Boolean(config && config.loopStart !== null && config.loopEnd !== null),
   };
-  await page.waitForFunction((expected) => {
-    const video = document.querySelector(".video-frame video") as HTMLVideoElement | null;
-    if (!video || video.readyState < 1 || !Number.isFinite(video.duration) || video.duration <= 0) return false;
-    if (expected.lyrics && !document.querySelector(".lyrics-list")) return false;
-    if (expected.loop && !document.querySelector(".loop-region")) return false;
-    return true;
-  }, { lyrics: expect.lyrics, loop: expect.loop }, { timeout: 15000 });
-  await page.waitForFunction((expected) => {
-    const input = document.querySelector('input[aria-label="Tempo in beats per minute"]') as HTMLInputElement | null;
-    if (expected.bpm !== null && input?.value !== expected.bpm) return false;
-    if (expected.rows !== null && document.querySelectorAll(".tempo-changes li").length !== expected.rows) return false;
-    if (expected.sections !== null && document.querySelectorAll(".saved-sections li").length !== expected.sections) return false;
-    return true;
-  }, { bpm: expect.bpm, rows: expect.rows, sections: expect.sections }, { timeout: 15000 });
+  await page.evaluate(async (want) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    const mediaReady = (): boolean => {
+      const video = document.querySelector(".video-frame video") as HTMLVideoElement | null;
+      return Boolean(video && video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0);
+    };
+    await sim.waitFor(mediaReady, 15000, "fixture media");
+    await sim.waitFor(() => {
+      const lyricsReady = !want.lyrics || Boolean(document.querySelector(".lyrics-list"));
+      const loopReady = !want.loop || Boolean(document.querySelector(".loop-region"));
+      return lyricsReady && loopReady;
+    }, 15000, "fixture lyrics/loop");
+    await sim.waitFor(() => {
+      const input = document.querySelector('input[aria-label="Tempo in beats per minute"]') as HTMLInputElement | null;
+      const bpmReady = want.bpm === null || input?.value === want.bpm;
+      const rowsReady = want.rows === null || document.querySelectorAll(".tempo-changes li").length === want.rows;
+      const sectionsReady = want.sections === null || document.querySelectorAll(".saved-sections li").length === want.sections;
+      return bpmReady && rowsReady && sectionsReady;
+    }, 15000, "fixture controls");
+    await sim.finish();
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
+  }, expected);
 }
 
 export async function listOfflineFiles(page: Page): Promise<string[]> {
@@ -201,7 +363,7 @@ export async function listOfflineFiles(page: Page): Promise<string[]> {
         keys(): AsyncIterableIterator<string>;
       };
       const names: string[] = [];
-      for await (const name of directory.keys()) names.push(name);
+      for await (const name of directory.keys()) if (!name.endsWith(".crswap")) names.push(name);
       return names;
     } catch {
       return [];
@@ -210,47 +372,59 @@ export async function listOfflineFiles(page: Page): Promise<string[]> {
 }
 
 export async function waitForOfflineSaved(page: Page, timeoutMs = 15000): Promise<string[]> {
-  await page.waitForFunction(async () => {
-    try {
-      const root = await navigator.storage.getDirectory();
-      const app = await root.getDirectoryHandle("choreo-viewer", { create: false });
-      const directory = (await app.getDirectoryHandle("videos", { create: false })) as FileSystemDirectoryHandle & {
-        keys(): AsyncIterableIterator<string>;
-      };
-      for await (const name of directory.keys()) {
-        if (name.length > 0) return true;
+  return page.evaluate(async (timeout) => {
+    const read = async (): Promise<string[]> => {
+      try {
+        const root = await navigator.storage.getDirectory();
+        const app = await root.getDirectoryHandle("choreo-viewer", { create: false });
+        const directory = (await app.getDirectoryHandle("videos", { create: false })) as FileSystemDirectoryHandle & {
+          keys(): AsyncIterableIterator<string>;
+        };
+        const names: string[] = [];
+        for await (const name of directory.keys()) if (!name.endsWith(".crswap")) names.push(name);
+        return names;
+      } catch {
+        return [];
       }
-      return false;
-    } catch {
-      return false;
+    };
+    const deadline = performance.now() + timeout;
+    for (;;) {
+      const names = await read();
+      if (names.length > 0) return names;
+      if (performance.now() > deadline) throw new Error("timed out waiting for offline save");
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 5);
+      });
     }
-  }, undefined, { timeout: timeoutMs, polling: 100 });
-  return listOfflineFiles(page);
+  }, timeoutMs);
 }
 
 export async function waitForRestoredVideo(page: Page, timeoutMs = 15000): Promise<void> {
-  await page.waitForSelector(".video-frame video", { timeout: timeoutMs });
-  await page.waitForFunction(() => {
-    const video = document.querySelector(".video-frame video") as HTMLVideoElement | null;
-    return Boolean(video && video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0);
-  }, undefined, { timeout: timeoutMs });
-  await settle(page);
+  await ensureFastHelpers(page);
+  await page.evaluate(async (timeout) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.waitFor(() => {
+      const video = document.querySelector(".video-frame video") as HTMLVideoElement | null;
+      return Boolean(video && video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0);
+    }, timeout, "restored video");
+    await sim.finish();
+  }, timeoutMs);
 }
 
 export async function ensurePaneExpanded(page: Page, pane: PaneId): Promise<void> {
-  const toggle = page.locator(`.pane-toggle[data-pane="${pane}"]`);
-  if ((await toggle.getAttribute("aria-expanded")) === "true") return;
-  await toggle.click();
-  await page.waitForFunction((paneId) => document.querySelector(`.pane-toggle[data-pane="${paneId}"]`)?.getAttribute("aria-expanded") === "true", pane, { timeout: 5000 });
-  await settle(page);
+  await ensureFastHelpers(page);
+  await page.evaluate(async (paneId) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.ensurePaneExpanded(paneId);
+  }, pane);
 }
 
 export async function collapsePane(page: Page, pane: PaneId): Promise<void> {
-  const toggle = page.locator(`.pane-toggle[data-pane="${pane}"]`);
-  if ((await toggle.getAttribute("aria-expanded")) === "false") return;
-  await toggle.click();
-  await page.waitForFunction((paneId) => document.querySelector(`.pane-toggle[data-pane="${paneId}"]`)?.getAttribute("aria-expanded") === "false", pane, { timeout: 5000 });
-  await settle(page);
+  await ensureFastHelpers(page);
+  await page.evaluate(async (paneId) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.collapsePane(paneId);
+  }, pane);
 }
 
 export async function paneStates(page: Page): Promise<Record<PaneId, boolean>> {
@@ -266,11 +440,31 @@ export async function paneStates(page: Page): Promise<Record<PaneId, boolean>> {
 }
 
 export async function expandAllPanes(page: Page): Promise<void> {
-  for (const pane of PANE_IDS) await ensurePaneExpanded(page, pane);
+  await ensureFastHelpers(page);
+  await page.evaluate(async (paneIds) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    for (const pane of paneIds) {
+      const toggle = sim.query(`.pane-toggle[data-pane="${pane}"]`);
+      if (toggle.getAttribute("aria-expanded") === "true") continue;
+      await sim.clickElement(toggle);
+    }
+    await sim.waitFor(() => paneIds.every((pane) => document.querySelector(`.pane-toggle[data-pane="${pane}"]`)?.getAttribute("aria-expanded") === "true"), 5000, "panes expanded");
+    await sim.finish();
+  }, [...PANE_IDS]);
 }
 
 export async function collapseAllPanes(page: Page): Promise<void> {
-  for (const pane of PANE_IDS) await collapsePane(page, pane);
+  await ensureFastHelpers(page);
+  await page.evaluate(async (paneIds) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    for (const pane of paneIds) {
+      const toggle = sim.query(`.pane-toggle[data-pane="${pane}"]`);
+      if (toggle.getAttribute("aria-expanded") === "false") continue;
+      await sim.clickElement(toggle);
+    }
+    await sim.waitFor(() => paneIds.every((pane) => document.querySelector(`.pane-toggle[data-pane="${pane}"]`)?.getAttribute("aria-expanded") === "false"), 5000, "panes collapsed");
+    await sim.finish();
+  }, [...PANE_IDS]);
 }
 
 export async function paneBodyReport(page: Page, pane: PaneId): Promise<PaneBodyReport> {
@@ -284,12 +478,14 @@ export async function paneBodyReport(page: Page, pane: PaneId): Promise<PaneBody
       focusBlocked = document.activeElement !== control;
       if (!focusBlocked) control.blur();
     }
+    const toggle = document.querySelector(`.pane-toggle[data-pane="${paneId}"]`);
     return {
       inert: body.hasAttribute("inert"),
       ariaHidden: body.getAttribute("aria-hidden"),
       expanded: body.getAttribute("data-expanded"),
       visibility: getComputedStyle(body).visibility,
       focusBlocked,
+      toggleExpanded: toggle?.getAttribute("aria-expanded") ?? null,
     };
   }, pane);
   assert.ok(report, `missing pane body for ${pane}`);
@@ -306,126 +502,175 @@ export async function elementRect(page: Page, selector: string): Promise<Rect> {
 }
 
 export async function setBpm(page: Page, bpm: number): Promise<void> {
-  await ensurePaneExpanded(page, "tempo");
-  const input = page.locator('input[aria-label="Tempo in beats per minute"]');
-  await input.fill(String(bpm));
-  await input.press("Enter");
-  await page.waitForFunction((expected) => {
-    const field = document.querySelector('input[aria-label="Tempo in beats per minute"]') as HTMLInputElement | null;
-    const firstRow = document.querySelector(".tempo-changes .tempo-segment-bpm")?.textContent ?? "";
-    const ticks = document.querySelectorAll(".track-ticks i").length;
-    return field?.value === String(expected) && firstRow === `${expected} BPM` && ticks > 0;
-  }, bpm, { timeout: 10000 });
-  await settle(page);
+  await ensureFastHelpers(page);
+  await page.evaluate(async (expected) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.ensurePaneExpanded("tempo");
+    const selector = 'input[aria-label="Tempo in beats per minute"]';
+    const input = await sim.setValue(selector, String(expected));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    input.blur();
+    await sim.waitFor(() => {
+      const field = document.querySelector('input[aria-label="Tempo in beats per minute"]') as HTMLInputElement | null;
+      const firstRow = document.querySelector(".tempo-changes .tempo-segment-bpm")?.textContent ?? "";
+      const ticks = document.querySelectorAll(".track-ticks i").length;
+      return field?.value === String(expected) && firstRow === `${expected} BPM` && ticks > 0;
+    }, 10000, `bpm ${expected}`);
+    await sim.finish();
+  }, bpm);
 }
 
 export async function seekVideo(page: Page, seconds: number): Promise<void> {
-  await page.evaluate((time) => {
-    const video = document.querySelector(".video-frame video") as HTMLVideoElement | null;
-    if (video) video.currentTime = time;
-  }, seconds);
-  const label = formatTime(seconds);
-  await page.waitForFunction(({ time, label: expected }) => {
-    const video = document.querySelector(".video-frame video") as HTMLVideoElement | null;
-    const readout = document.querySelector(".timeline-current time")?.textContent ?? "";
-    return Boolean(video && Math.abs(video.currentTime - time) < 0.2 && readout === expected);
-  }, { time: seconds, label }, { timeout: 5000 });
+  await ensureFastHelpers(page);
+  await page.evaluate(async ({ time, label }) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.seek(time, label);
+  }, { time: seconds, label: formatTime(seconds) });
 }
 
 export async function seekTimeline(page: Page, seconds: number): Promise<void> {
+  await ensureFastHelpers(page);
   await ensurePaneExpanded(page, "loop");
-  await page.evaluate((value) => {
-    const input = document.querySelector(".timeline-seek") as HTMLInputElement | null;
-    if (!input) return;
+  await page.evaluate(async ({ time, label }) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    const input = sim.query(".timeline-seek") as HTMLInputElement;
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-    setter?.call(input, String(value));
+    setter?.call(input, String(time));
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.dispatchEvent(new Event("pointerup", { bubbles: true }));
-  }, seconds);
-  const label = formatTime(seconds);
-  await page.waitForFunction(({ time, label: expected }) => {
-    const video = document.querySelector(".video-frame video") as HTMLVideoElement | null;
-    const readout = document.querySelector(".timeline-current time")?.textContent ?? "";
-    return Boolean(video && Math.abs(video.currentTime - time) < 0.2 && readout === expected);
-  }, { time: seconds, label }, { timeout: 5000 });
+    await sim.waitFor(() => {
+      const video = document.querySelector(".video-frame video") as HTMLVideoElement | null;
+      const readout = document.querySelector(".timeline-current time")?.textContent ?? "";
+      return Boolean(video && Math.abs(video.currentTime - time) < 0.2 && readout === label);
+    }, 5000, `timeline seek ${time}s`);
+  }, { time: seconds, label: formatTime(seconds) });
 }
 
 export async function openTempoChangeForm(page: Page, timeSeconds: number): Promise<string> {
-  await ensurePaneExpanded(page, "tempo");
-  await seekVideo(page, timeSeconds);
-  await page.locator(".tempo-changes-heading button").click();
-  const input = page.locator('input[aria-label="BPM for new tempo change"]');
-  await input.waitFor({ state: "visible", timeout: 5000 });
-  return input.inputValue();
+  await ensureFastHelpers(page);
+  return page.evaluate(async ({ time, label }) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.ensurePaneExpanded("tempo");
+    await sim.seek(time, label);
+    await sim.click(".tempo-changes-heading button");
+    await sim.waitFor(() => Boolean(document.querySelector('input[aria-label="BPM for new tempo change"]')), 5000, "tempo change form");
+    const input = sim.query('input[aria-label="BPM for new tempo change"]') as HTMLInputElement;
+    return input.value;
+  }, { time: timeSeconds, label: formatTime(timeSeconds) });
 }
 
 export async function submitTempoChangeForm(page: Page, bpm: number): Promise<void> {
-  const input = page.locator('input[aria-label="BPM for new tempo change"]');
-  const before = await page.locator(".tempo-changes li").count();
-  await input.fill(String(bpm));
-  await page.locator(".tempo-change-add button.primary").click();
-  await page.waitForFunction((count) => document.querySelectorAll(".tempo-changes li").length > count, before, { timeout: 5000 });
-  await settle(page);
+  await ensureFastHelpers(page);
+  await page.evaluate(async (value) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    const before = document.querySelectorAll(".tempo-changes li").length;
+    await sim.setValue('input[aria-label="BPM for new tempo change"]', String(value));
+    await sim.click(".tempo-change-add button.primary");
+    await sim.waitFor(() => document.querySelectorAll(".tempo-changes li").length > before, 5000, "tempo change added");
+    await sim.finish();
+  }, bpm);
 }
 
 export async function editTempoRow(page: Page, rowIndex: number, bpm: number): Promise<void> {
-  await ensurePaneExpanded(page, "tempo");
-  await page.locator(".tempo-changes li").nth(rowIndex).locator(".tempo-segment-edit-button").click();
-  const edit = page.locator(".tempo-segment-edit");
-  await edit.waitFor({ state: "visible", timeout: 5000 });
-  await edit.locator('input[type="number"]').fill(String(bpm));
-  await edit.locator("button.primary").click();
-  await edit.waitFor({ state: "detached", timeout: 5000 });
-  await settle(page);
+  await ensureFastHelpers(page);
+  await page.evaluate(async ({ index, value }) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.ensurePaneExpanded("tempo");
+    const row = sim.query(".tempo-changes li", index);
+    const editButton = row.querySelector(".tempo-segment-edit-button") as HTMLElement | null;
+    if (!editButton) throw new Error(`missing edit button for tempo row ${index}`);
+    await sim.clickElement(editButton);
+    await sim.waitFor(() => Boolean(document.querySelector(".tempo-segment-edit")), 5000, "tempo edit form");
+    await sim.setValue('.tempo-segment-edit input[type="number"]', String(value));
+    await sim.click(".tempo-segment-edit button.primary");
+    await sim.waitFor(() => !document.querySelector(".tempo-segment-edit"), 5000, "tempo edit closed");
+    await sim.finish();
+  }, { index: rowIndex, value: bpm });
 }
 
 export async function deleteTempoRow(page: Page, rowIndex: number): Promise<void> {
-  await ensurePaneExpanded(page, "tempo");
-  const before = await page.locator(".tempo-changes li").count();
-  const row = page.locator(".tempo-changes li").nth(rowIndex);
-  const remove = row.locator(".tempo-segment-delete");
-  await remove.click();
-  await page.waitForFunction((index) => {
-    const button = document.querySelectorAll(".tempo-changes li")[index]?.querySelector(".tempo-segment-delete");
-    return (button?.getAttribute("aria-label") ?? "").startsWith("Confirm");
-  }, rowIndex, { timeout: 5000 });
-  await remove.click();
-  await page.waitForFunction((count) => document.querySelectorAll(".tempo-changes li").length < count, before, { timeout: 5000 });
-  await settle(page);
+  await ensureFastHelpers(page);
+  await page.evaluate(async (index) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.ensurePaneExpanded("tempo");
+    const before = document.querySelectorAll(".tempo-changes li").length;
+    const remove = () => {
+      const row = sim.query(".tempo-changes li", index);
+      const button = row.querySelector(".tempo-segment-delete") as HTMLElement | null;
+      if (!button) throw new Error(`missing delete button for tempo row ${index}`);
+      return button;
+    };
+    await sim.clickElement(remove());
+    await sim.waitFor(() => (remove().getAttribute("aria-label") ?? "").startsWith("Confirm"), 5000, "tempo delete confirm");
+    await sim.clickElement(remove());
+    await sim.waitFor(() => document.querySelectorAll(".tempo-changes li").length < before, 5000, "tempo row deleted");
+    await sim.finish();
+  }, rowIndex);
 }
 
 export async function markLoopAt(page: Page, which: "start" | "end", timeSeconds: number): Promise<void> {
-  await ensurePaneExpanded(page, "loop");
-  await seekVideo(page, timeSeconds);
-  await page.locator(".loop-actions .mark-button").nth(which === "start" ? 0 : 1).click();
-  await settle(page);
+  await ensureFastHelpers(page);
+  await page.evaluate(async ({ time, label, index }) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.ensurePaneExpanded("loop");
+    await sim.seek(time, label);
+    await sim.click(".loop-actions .mark-button", index);
+    await sim.finish();
+  }, { time: timeSeconds, label: formatTime(timeSeconds), index: which === "start" ? 0 : 1 });
 }
 
-export async function saveSection(page: Page): Promise<void> {
-  const before = await page.locator(".saved-sections li").count();
-  await page.locator(".saved-sections .pane-action").click();
-  await page.waitForFunction((count) => document.querySelectorAll(".saved-sections li").length > count, before, { timeout: 5000 });
-  await settle(page);
+export async function saveSection(page: Page): Promise<number> {
+  await ensureFastHelpers(page);
+  return page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    const before = document.querySelectorAll(".saved-sections li").length;
+    await sim.click(".saved-sections .pane-action");
+    await sim.waitFor(() => document.querySelectorAll(".saved-sections li").length > before, 5000, "section saved");
+    await sim.finish();
+    return document.querySelectorAll(".saved-sections li").length;
+  });
 }
 
 export async function loadSection(page: Page, index: number): Promise<void> {
-  await ensurePaneExpanded(page, "sections");
-  await page.locator(".saved-section-load").nth(index).click();
-  await settle(page);
+  await ensureFastHelpers(page);
+  await page.evaluate(async (target) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.ensurePaneExpanded("sections");
+    await sim.click(".saved-section-load", target);
+    await sim.finish();
+  }, index);
 }
 
 export async function deleteSection(page: Page, index: number): Promise<void> {
-  await ensurePaneExpanded(page, "sections");
-  const before = await page.locator(".saved-sections li").count();
-  const remove = page.locator(".saved-section-delete").nth(index);
-  await remove.click();
-  await page.waitForFunction((target) => {
-    const button = document.querySelectorAll(".saved-section-delete")[target];
-    return (button?.getAttribute("aria-label") ?? "").startsWith("Confirm");
-  }, index, { timeout: 5000 });
-  await remove.click();
-  await page.waitForFunction((count) => document.querySelectorAll(".saved-sections li").length < count, before, { timeout: 5000 });
-  await settle(page);
+  await ensureFastHelpers(page);
+  await page.evaluate(async (target) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.ensurePaneExpanded("sections");
+    const before = document.querySelectorAll(".saved-sections li").length;
+    const remove = () => sim.query(".saved-section-delete", target);
+    await sim.clickElement(remove());
+    await sim.waitFor(() => (remove().getAttribute("aria-label") ?? "").startsWith("Confirm"), 5000, "section delete confirm");
+    await sim.clickElement(remove());
+    await sim.waitFor(() => document.querySelectorAll(".saved-sections li").length < before, 5000, "section deleted");
+    await sim.finish();
+  }, index);
+}
+
+export async function clickControl(page: Page, selector: string, index = 0): Promise<void> {
+  await ensureFastHelpers(page);
+  await page.evaluate(async ({ target, targetIndex }) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.click(target, targetIndex);
+    await sim.finish();
+  }, { target: selector, targetIndex: index });
+}
+
+export async function readText(page: Page, selector: string, index = 0): Promise<string> {
+  return page.evaluate(({ target, targetIndex }) => (document.querySelectorAll(target)[targetIndex]?.textContent ?? "").trim(), { target: selector, targetIndex: index });
+}
+
+export async function readAttribute(page: Page, selector: string, name: string, index = 0): Promise<string | null> {
+  return page.evaluate(({ target, targetIndex, attribute }) => document.querySelectorAll(target)[targetIndex]?.getAttribute(attribute) ?? null, { target: selector, targetIndex: index, attribute: name });
 }
 
 export async function assertNoInvalidReadouts(page: Page, contextLabel = ""): Promise<void> {
@@ -465,6 +710,16 @@ export async function assertResponsive(page: Page): Promise<void> {
     });
   }));
   assert.equal(painted, true, "app did not paint a responsive frame");
+}
+
+export async function fastReload(page: Page): Promise<void> {
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
+  await page.waitForSelector(".app-shell", { state: "attached", timeout: 15000 });
+  await page.waitForFunction(() => {
+    const shell = document.querySelector(".app-shell");
+    if (!shell) return false;
+    return Object.keys(shell).some((key) => key.startsWith("__reactProps$"));
+  }, undefined, { timeout: 15000 });
 }
 
 function resolveFfmpeg(): string {

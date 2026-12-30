@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import { assertInvariants, defineScenario, IPAD_VIEWPORTS, loadVideo, settle, type SimSession } from "../harness";
+import { defineScenario, IPAD_VIEWPORTS } from "../harness";
+import { assertBatchCheck } from "../harness/batch";
 import {
-  assertNoInvalidReadouts,
+  clickControl,
   collapsePane,
   ensurePaneExpanded,
+  fastReload,
   loadSection,
+  loadVideoFast,
   markLoopAt,
+  readAttribute,
   readLastVideoKey,
+  readText,
   saveSection,
   setBpm,
   waitForOfflineSaved,
@@ -38,12 +43,11 @@ export default defineScenario({
   viewports: [IPAD_VIEWPORTS[0]],
   run: async (ctx) => {
     const page = ctx.session.page;
-    await loadVideo(page, ctx.media.landscape.path);
+    await loadVideoFast(page, ctx.media.landscape.path);
     await setBpm(page, 120);
     await runMarkedLoop(page);
-    await runSectionLoop(ctx.session, page);
-    await assertNoInvalidReadouts(page);
-    await assertInvariants(page);
+    await runSectionLoop(page);
+    await assertBatchCheck(page, { readouts: true });
     ctx.log("collapsed Loop summary matched footer for marked, saved/loaded and reloaded 1-bar loops");
   },
 });
@@ -94,32 +98,30 @@ async function runMarkedLoop(page: Page): Promise<void> {
   await collapsePane(page, "loop");
   const collapsed = await readLoopUi(page);
   assertLoopUi(collapsed, { footer: "1 bar", summary: "1 bar · A–B", stepper: "4 bars" });
-  assert.equal(await page.locator('.pane-toggle[data-pane="loop"]').getAttribute("aria-expanded"), "false");
+  assert.equal(await readAttribute(page, '.pane-toggle[data-pane="loop"]', "aria-expanded"), "false");
 }
 
-async function runSectionLoop(session: SimSession, page: Page): Promise<void> {
+async function runSectionLoop(page: Page): Promise<void> {
   await saveSection(page);
   const saved = await readLoopUi(page);
   assertLoopUi(saved, { footer: "1 bar", summary: "1 bar · A–B", stepper: "4 bars", sections: 1, sectionsSummary: "1" });
-  assert.match((await page.locator(".saved-sections li").first().textContent()) ?? "", /Section 1/);
+  assert.match(await readText(page, ".saved-sections li", 0), /Section 1/);
   await ensurePaneExpanded(page, "loop");
-  await page.locator(".loop-footer button").click();
-  await settle(page);
+  await clickControl(page, ".loop-footer button");
   const cleared = await readLoopUi(page);
   assertLoopUi(cleared, { footer: "", summary: "4 bars", stepper: "4 bars", markA: "Set start", markB: "Set end", region: false });
   assert.doesNotMatch(cleared.summary, /A–B/);
   await loadSection(page, 0);
   const loaded = await readLoopUi(page);
   assertLoopUi(loaded, { footer: "1 bar", summary: "1 bar · A–B", stepper: "1 bar", region: true });
-  assert.match((await page.locator(".timeline-current time").textContent()) ?? "", /^0:00$/);
+  assert.match(await readText(page, ".timeline-current time"), /^0:00$/);
   await waitForOfflineSaved(page);
   await readLastVideoKey(page);
   await collapsePane(page, "loop");
-  await session.reload({ keepStorage: true });
+  await fastReload(page);
   await waitForRestoredVideo(page);
-  await settle(page);
   const reloaded = await readLoopUi(page);
   assertLoopUi(reloaded, { footer: "1 bar", summary: "1 bar · A–B", stepper: "4 bars", region: true });
-  assert.equal(await page.locator('.pane-toggle[data-pane="loop"]').getAttribute("aria-expanded"), "false");
+  assert.equal(await readAttribute(page, '.pane-toggle[data-pane="loop"]', "aria-expanded"), "false");
   assert.notEqual(reloaded.stepper, reloaded.footer, "after reload the stepper resets to 4 while the saved loop stays 1 bar");
 }

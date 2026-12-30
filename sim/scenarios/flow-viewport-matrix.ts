@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import { assertInvariants, defineScenario, IPAD_VIEWPORTS, measureLayout } from "../harness";
+import { defineScenario, IPAD_VIEWPORTS, measureLayout } from "../harness";
+import { assertBatchCheck } from "../harness/batch";
 import { PANE_IDS } from "../../src/lib/pane-store";
 import {
-  assertNoInvalidReadouts,
   collapseAllPanes,
   loadVideoWithFixtures,
   makeLyricsSong,
@@ -29,12 +29,10 @@ export default defineScenario({
       song: makeLyricsSong(),
     });
     await assertDefaultState(page, viewport.name);
-    await assertInvariants(page);
-    await assertNoInvalidReadouts(page, `${viewport.name} default`);
+    await assertBatchCheck(page, { readouts: true, readoutLabel: `${viewport.name} default` });
     await collapseAllPanes(page);
     await assertCollapsedState(page, viewport.name);
-    await assertInvariants(page);
-    await assertNoInvalidReadouts(page, `${viewport.name} collapsed`);
+    await assertBatchCheck(page, { readouts: true, readoutLabel: `${viewport.name} collapsed` });
     log(`${viewport.name}: default and all-collapsed pane states satisfy every invariant`);
   },
 });

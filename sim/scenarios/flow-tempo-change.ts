@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import { assertInvariants, defineScenario, IPAD_VIEWPORTS, loadVideo, settle } from "../harness";
+import { defineScenario, IPAD_VIEWPORTS } from "../harness";
+import { assertBatchCheck } from "../harness/batch";
 import {
-  assertNoInvalidReadouts,
   editTempoRow,
   ensureTempoChangeMedia,
+  loadVideoFast,
   openTempoChangeForm,
   submitTempoChangeForm,
+  type SimHelpers,
 } from "./_fixtures";
 
 interface TempoUi {
@@ -27,8 +29,7 @@ export default defineScenario({
     const page = session.page;
     const detected = await runDetect(page);
     await runAddEditDelete(page, detected.ticks);
-    await assertNoInvalidReadouts(page);
-    await assertInvariants(page);
+    await assertBatchCheck(page, { readouts: true });
     log(`${detected.status}; added, edited and two-step deleted a tempo change with bar ticks updating each time`);
   },
 });
@@ -59,13 +60,15 @@ async function readTempoUi(page: Page): Promise<TempoUi> {
 }
 
 async function runDetect(page: Page): Promise<{ status: string; ticks: string[] }> {
-  await loadVideo(page, await ensureTempoChangeMedia());
-  await page.locator(".analyze-button").click();
-  await page.waitForFunction(() => {
-    const status = document.querySelector(".analysis-status");
-    return Boolean(status && /Detected|No clear|failed/i.test(status.textContent ?? ""));
-  }, undefined, { timeout: 120000 });
-  await settle(page);
+  await loadVideoFast(page, await ensureTempoChangeMedia());
+  await page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.click(".analyze-button");
+    await sim.waitFor(() => {
+      const status = document.querySelector(".analysis-status");
+      return Boolean(status && /Detected|No clear|failed/i.test(status.textContent ?? ""));
+    }, 120000, "tempo analysis");
+  });
   const ui = await readTempoUi(page);
   assert.match(ui.status, /^Detected 120(\.\d+)? BPM · 2 tempo changes$/, `unexpected analysis status: ${ui.status}`);
   assert.equal(ui.rowCount, 2, "detected tempo map should show two rows");
@@ -110,14 +113,30 @@ async function runAddEditDelete(page: Page, baselineTicks: string[]): Promise<vo
 }
 
 async function deleteTempoRowChecked(page: Page, rowIndex: number): Promise<void> {
-  const before = await page.locator(".tempo-changes li").count();
-  const remove = page.locator(".tempo-changes li").nth(rowIndex).locator(".tempo-segment-delete");
-  await remove.click();
-  const label = (await remove.getAttribute("aria-label")) ?? "";
-  assert.ok(label.startsWith("Confirm deleting tempo change"), `first delete click should ask for confirmation, got ${label}`);
-  assert.equal(await remove.textContent(), "Delete?");
-  assert.equal(await page.locator(".tempo-changes li").count(), before, "first delete click should not remove the row");
-  await remove.click();
-  await page.waitForFunction((count) => document.querySelectorAll(".tempo-changes li").length < count, before, { timeout: 5000 });
-  await settle(page);
+  const state = await page.evaluate(async (index) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    const before = document.querySelectorAll(".tempo-changes li").length;
+    const row = sim.query(".tempo-changes li", index);
+    const button = row.querySelector(".tempo-segment-delete") as HTMLElement | null;
+    if (!button) throw new Error(`missing delete button for tempo row ${index}`);
+    await sim.clickElement(button);
+    return {
+      before,
+      label: button.getAttribute("aria-label") ?? "",
+      text: button.textContent ?? "",
+      count: document.querySelectorAll(".tempo-changes li").length,
+    };
+  }, rowIndex);
+  assert.ok(state.label.startsWith("Confirm deleting tempo change"), `first delete click should ask for confirmation, got ${state.label}`);
+  assert.equal(state.text, "Delete?");
+  assert.equal(state.count, state.before, "first delete click should not remove the row");
+  await page.evaluate(async ({ index, before }) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    const row = sim.query(".tempo-changes li", index);
+    const button = row.querySelector(".tempo-segment-delete") as HTMLElement | null;
+    if (!button) throw new Error(`missing delete button for tempo row ${index}`);
+    await sim.clickElement(button);
+    await sim.waitFor(() => document.querySelectorAll(".tempo-changes li").length < before, 5000, "tempo row deleted");
+    await sim.finish();
+  }, { index: rowIndex, before: state.before });
 }

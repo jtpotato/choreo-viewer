@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import { assertInvariants, defineScenario, IPAD_VIEWPORTS, loadVideo, settle } from "../harness";
+import { defineScenario, IPAD_VIEWPORTS } from "../harness";
+import { assertBatchCheck } from "../harness/batch";
 import {
-  assertNoInvalidReadouts,
+  clickControl,
   loadSection,
+  loadVideoFast,
   markLoopAt,
+  readAttribute,
+  readText,
   saveSection,
   seekVideo,
   setBpm,
+  type SimHelpers,
 } from "./_fixtures";
 
 interface LoopState {
@@ -29,12 +34,11 @@ export default defineScenario({
   viewports: [IPAD_VIEWPORTS[0]],
   run: async ({ session, media, log }) => {
     const page = session.page;
-    await loadVideo(page, media.landscape.path);
+    await loadVideoFast(page, media.landscape.path);
     await setBpm(page, 120);
     await runMarkAndBars(page);
     await runClearLoadDelete(page);
-    await assertNoInvalidReadouts(page);
-    await assertInvariants(page);
+    await assertBatchCheck(page, { readouts: true });
     log("marked A/B, stepped bars, cleared, saved/loaded and two-step deleted a section");
   },
 });
@@ -69,10 +73,13 @@ async function readLoopState(page: Page): Promise<LoopState> {
 }
 
 async function clickBars(page: Page, direction: "up" | "down"): Promise<LoopState> {
-  const button = page.locator(".bar-stepper button").nth(direction === "down" ? 0 : 1);
-  assert.equal(await button.isDisabled(), false, `bars ${direction} button should be enabled`);
-  await button.click();
-  await settle(page);
+  const index = direction === "down" ? 0 : 1;
+  const enabled = await page.evaluate((target) => {
+    const button = document.querySelectorAll(".bar-stepper button")[target] as HTMLButtonElement | undefined;
+    return Boolean(button && !button.disabled);
+  }, index);
+  assert.equal(enabled, true, `bars ${direction} button should be enabled`);
+  await clickControl(page, ".bar-stepper button", index);
   return readLoopState(page);
 }
 
@@ -127,10 +134,9 @@ async function runClearLoadDelete(page: Page): Promise<void> {
   const saved = await readLoopState(page);
   assert.equal(saved.sections, 1);
   assert.equal(saved.sectionsSummary, "1");
-  assert.match((await page.locator(".saved-sections li").first().textContent()) ?? "", /Section 1.*M1 B1 – M2 B1/);
-  assert.equal(await page.locator('.pane-body[data-pane="sections"]').getAttribute("data-expanded"), "true");
-  await page.locator(".loop-footer button").click();
-  await settle(page);
+  assert.match(await readText(page, ".saved-sections li", 0), /Section 1.*M1 B1 – M2 B1/);
+  assert.equal(await readAttribute(page, '.pane-body[data-pane="sections"]', "data-expanded"), "true");
+  await clickControl(page, ".loop-footer button");
   const cleared = await readLoopState(page);
   assert.equal(cleared.footer, "");
   assert.equal(cleared.region, false);
@@ -145,26 +151,38 @@ async function runClearLoadDelete(page: Page): Promise<void> {
   assert.equal(loaded.summary, "1 bar · A–B");
   assert.equal(loaded.stepper, "1 bar");
   assert.equal(loaded.region, true);
-  assert.equal(await page.locator(".timeline-current time").textContent(), "0:00");
+  assert.equal(await readText(page, ".timeline-current time"), "0:00");
   await deleteSectionChecked(page);
   const deleted = await readLoopState(page);
   assert.equal(deleted.sections, 0);
   assert.equal(deleted.sectionsSummary, "0");
   assert.equal(deleted.footer, "1 bar", "deleting a saved section should not clear the active loop");
-  assert.match((await page.locator(".saved-sections .pane-body-content").textContent()) ?? "", /No saved sections/);
+  assert.match(await readText(page, ".saved-sections .pane-body-content"), /No saved sections/);
 }
 
 async function deleteSectionChecked(page: Page): Promise<void> {
-  const remove = page.locator(".saved-section-delete").first();
-  const before = await page.locator(".saved-sections li").count();
-  const label = (await remove.getAttribute("aria-label")) ?? "";
-  assert.equal(label, "Delete Section 1");
-  await remove.click();
-  const confirmLabel = (await remove.getAttribute("aria-label")) ?? "";
-  assert.equal(confirmLabel, "Confirm deleting Section 1");
-  assert.equal(await remove.textContent(), "Delete?");
-  assert.equal(await page.locator(".saved-sections li").count(), before, "first delete click should not remove the section");
-  await remove.click();
-  await page.waitForFunction((count) => document.querySelectorAll(".saved-sections li").length < count, before, { timeout: 5000 });
-  await settle(page);
+  const state = await page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    const before = document.querySelectorAll(".saved-sections li").length;
+    const button = sim.query(".saved-section-delete", 0);
+    const label = button.getAttribute("aria-label") ?? "";
+    await sim.clickElement(button);
+    return {
+      before,
+      label,
+      confirmLabel: button.getAttribute("aria-label") ?? "",
+      text: button.textContent ?? "",
+      count: document.querySelectorAll(".saved-sections li").length,
+    };
+  });
+  assert.equal(state.label, "Delete Section 1");
+  assert.equal(state.confirmLabel, "Confirm deleting Section 1");
+  assert.equal(state.text, "Delete?");
+  assert.equal(state.count, state.before, "first delete click should not remove the section");
+  await page.evaluate(async (before) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.clickElement(sim.query(".saved-section-delete", 0));
+    await sim.waitFor(() => document.querySelectorAll(".saved-sections li").length < before, 5000, "section deleted");
+    await sim.finish();
+  }, state.before);
 }

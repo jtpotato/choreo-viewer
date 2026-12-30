@@ -79,8 +79,10 @@ async function fetchResource(url: string): Promise<Resource> {
 }
 
 async function checkRootRoutes(baseUrl: string): Promise<string> {
-  const bare = await fetchResource(`${baseUrl}/choreo-viewer`);
-  const slash = await fetchResource(`${baseUrl}/choreo-viewer/`);
+  const [bare, slash] = await Promise.all([
+    fetchResource(`${baseUrl}/choreo-viewer`),
+    fetchResource(`${baseUrl}/choreo-viewer/`),
+  ]);
   assert.equal(bare.status, 200, "/choreo-viewer should return 200");
   assert.equal(slash.status, 200, "/choreo-viewer/ should return 200");
   assert.match(bare.contentType, /text\/html/, "/choreo-viewer should return HTML");
@@ -101,17 +103,20 @@ async function checkHtmlAssets(baseUrl: string, html: string): Promise<{ scripts
   const assets = extractHtmlAssets(html);
   assert.ok(assets.scripts.length >= 4, `expected several JS chunks in HTML, found ${assets.scripts.length}`);
   assert.ok(assets.styles.length >= 1, `expected a stylesheet in HTML, found ${assets.styles.length}`);
-  for (const asset of [...assets.scripts, ...assets.styles]) {
-    assert.ok(asset.startsWith("/choreo-viewer/"), `HTML asset is not prefixed with /choreo-viewer: ${asset}`);
-    const resource = await fetchResource(`${baseUrl}${asset}`);
+  const files = [...assets.scripts, ...assets.styles];
+  for (const asset of files) assert.ok(asset.startsWith("/choreo-viewer/"), `HTML asset is not prefixed with /choreo-viewer: ${asset}`);
+  const fetched = await Promise.all(files.map((asset) => fetchResource(`${baseUrl}${asset}`)));
+  for (let index = 0; index < files.length; index += 1) {
+    const asset = files[index]!;
+    const resource = fetched[index]!;
     assert.equal(resource.status, 200, `asset ${asset} should return 200`);
     if (asset.endsWith(".js")) assert.match(resource.contentType, /javascript/, `asset ${asset} should be JavaScript`);
     if (asset.endsWith(".css")) assert.match(resource.contentType, /text\/css/, `asset ${asset} should be CSS`);
   }
-  for (const link of assets.links) {
-    if (!link.startsWith("/choreo-viewer/")) continue;
-    const resource = await fetchResource(`${baseUrl}${link}`);
-    assert.equal(resource.status, 200, `HTML link ${link} should return 200`);
+  const prefixedLinks = assets.links.filter((link) => link.startsWith("/choreo-viewer/"));
+  const links = await Promise.all(prefixedLinks.map((link) => fetchResource(`${baseUrl}${link}`)));
+  for (let index = 0; index < prefixedLinks.length; index += 1) {
+    assert.equal(links[index]!.status, 200, `HTML link ${prefixedLinks[index]} should return 200`);
   }
   return { scripts: assets.scripts.length, styles: assets.styles.length };
 }
@@ -124,21 +129,21 @@ async function checkManifestAndIcons(baseUrl: string): Promise<number> {
   assert.equal(parsed.id, "/choreo-viewer/", "manifest id should be prefixed");
   const icons = parsed.icons ?? [];
   assert.ok(icons.length >= 3, "manifest should list app icons");
-  for (const icon of icons) {
-    assert.ok(icon.src.startsWith("/choreo-viewer/"), `manifest icon is not prefixed: ${icon.src}`);
-    const resource = await fetchResource(`${baseUrl}${icon.src}`);
-    assert.equal(resource.status, 200, `manifest icon ${icon.src} should return 200`);
-  }
-  for (const asset of STATIC_PATHS) {
-    const resource = await fetchResource(`${baseUrl}${asset}`);
-    assert.equal(resource.status, 200, `${asset} should return 200`);
+  for (const icon of icons) assert.ok(icon.src.startsWith("/choreo-viewer/"), `manifest icon is not prefixed: ${icon.src}`);
+  const targets = [...icons.map((icon) => icon.src), ...STATIC_PATHS];
+  const resources = await Promise.all(targets.map((target) => fetchResource(`${baseUrl}${target}`)));
+  for (let index = 0; index < targets.length; index += 1) {
+    const target = targets[index]!;
+    assert.equal(resources[index]!.status, 200, `${index < icons.length ? `manifest icon ${target}` : target} should return 200`);
   }
   return icons.length + STATIC_PATHS.length;
 }
 
 async function checkMissingRoutes(baseUrl: string): Promise<void> {
-  const unknown = await fetchResource(`${baseUrl}/choreo-viewer/unknown-route-check.js`);
+  const [unknown, unknownChunk] = await Promise.all([
+    fetchResource(`${baseUrl}/choreo-viewer/unknown-route-check.js`),
+    fetchResource(`${baseUrl}/choreo-viewer/_next/static/chunks/missing-chunk.js`),
+  ]);
   assert.equal(unknown.status, 404, "unknown prefixed path should return 404");
-  const unknownChunk = await fetchResource(`${baseUrl}/choreo-viewer/_next/static/chunks/missing-chunk.js`);
   assert.equal(unknownChunk.status, 404, "unknown chunk path should return 404");
 }

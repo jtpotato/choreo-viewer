@@ -1,25 +1,28 @@
 import type { Page } from "playwright-core";
-import { assertInvariants, checkInvariants, defineScenario, IPAD_VIEWPORTS, loadVideo, settle, type ScenarioContext } from "../harness";
+import { defineScenario, IPAD_VIEWPORTS, type ScenarioContext } from "../harness";
+import { assertBatchCheck } from "../harness/batch";
 import { PANE_IDS, type PaneId } from "../../src/lib/pane-store";
 import {
-  assertNoInvalidReadouts,
-  assertResponsive,
   collapseAllPanes,
   deleteSection,
   deleteTempoRow,
   editTempoRow,
   ensurePaneExpanded,
   expandAllPanes,
+  fastReload,
+  loadVideoFast,
   loadSection,
   markLoopAt,
   openTempoChangeForm,
   paneStates,
+  readText,
   saveSection,
   seekVideo,
   setBpm,
   submitTempoChangeForm,
   waitForOfflineSaved,
   waitForRestoredVideo,
+  type SimHelpers,
 } from "./_fixtures";
 
 interface FuzzAction {
@@ -38,10 +41,10 @@ export default defineScenario({
   seeds: [11, 23, 37],
   run: async (ctx) => {
     const page = ctx.session.page;
-    await loadVideo(page, ctx.media.landscape.path);
+    await loadVideoFast(page, ctx.media.landscape.path);
     await waitForOfflineSaved(page);
     await setBpm(page, 120);
-    await assertInvariants(page);
+    await assertBatchCheck(page, { readouts: true, responsive: true });
     const actionLog: string[] = [];
     for (let index = 0; index < ACTIONS_PER_SEED; index += 1) {
       const action = pickAction(ctx.rng);
@@ -98,7 +101,7 @@ async function activeLoopEnd(page: Page): Promise<number | null> {
 }
 
 async function pickPlayheadTime(page: Page, rng: () => number): Promise<number> {
-  const times = await page.locator(".tempo-changes .tempo-segment-time").allTextContents();
+  const times = await page.evaluate(() => Array.from(document.querySelectorAll(".tempo-changes .tempo-segment-time")).map((el) => (el.textContent ?? "").trim()));
   const used = new Set(times.map(parsePreciseSeconds));
   const loopEnd = await activeLoopEnd(page);
   const upper = loopEnd === null ? 25 : Math.max(0.5, loopEnd - 0.25);
@@ -112,14 +115,7 @@ async function pickPlayheadTime(page: Page, rng: () => number): Promise<number> 
 
 async function verifyState(page: Page, index: number, actionLog: string[], seed: number): Promise<void> {
   try {
-    const invariants = await checkInvariants(page);
-    const failed = invariants.filter((item) => !item.ok);
-    if (failed.length > 0) {
-      const detail = failed.map((item) => `${item.name}${item.detail ? ` (${item.detail})` : ""}`).join("; ");
-      throw new Error(`invariants failed: ${detail}`);
-    }
-    await assertNoInvalidReadouts(page, `action #${index}`);
-    await assertResponsive(page);
+    await assertBatchCheck(page, { readouts: true, readoutLabel: `action #${index}`, responsive: true });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`fuzz failed after action #${index} (seed ${seed}): ${message}\naction log:\n${actionLog.join("\n")}`, { cause: error });
@@ -131,8 +127,12 @@ async function actionTogglePane(ctx: ScenarioContext): Promise<string> {
   const pane = randomPane(ctx.rng);
   const before = await paneStates(page);
   const next = !before[pane];
-  await page.locator(`.pane-toggle[data-pane="${pane}"]`).click();
-  await page.waitForFunction(({ paneId, expected }) => document.querySelector(`.pane-toggle[data-pane="${paneId}"]`)?.getAttribute("aria-expanded") === expected, { paneId: pane, expected: String(next) }, { timeout: 5000 });
+  await page.evaluate(async ({ paneId, expected }) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.click(`.pane-toggle[data-pane="${paneId}"]`);
+    await sim.waitFor(() => document.querySelector(`.pane-toggle[data-pane="${paneId}"]`)?.getAttribute("aria-expanded") === expected, 5000, `pane ${paneId}`);
+    await sim.finish();
+  }, { paneId: pane, expected: String(next) });
   return `${pane} ${next ? "expand" : "collapse"}`;
 }
 
@@ -198,25 +198,34 @@ async function actionMarkLoop(ctx: ScenarioContext): Promise<string> {
 async function actionBars(ctx: ScenarioContext): Promise<string> {
   const page = ctx.session.page;
   await ensurePaneExpanded(page, "loop");
-  const down = page.locator(".bar-stepper button").nth(0);
-  const up = page.locator(".bar-stepper button").nth(1);
+  const state = await page.evaluate(() => {
+    const buttons = document.querySelectorAll(".bar-stepper button");
+    const down = buttons[0] as HTMLButtonElement | undefined;
+    const up = buttons[1] as HTMLButtonElement | undefined;
+    return { downDisabled: down?.disabled ?? true, upDisabled: up?.disabled ?? true };
+  });
   let direction = ctx.rng() < 0.5 ? "down" : "up";
-  if (direction === "down" && await down.isDisabled()) direction = "up";
-  if (direction === "up" && await up.isDisabled()) direction = "down";
-  const button = direction === "down" ? down : up;
-  if (await button.isDisabled()) return actionTogglePane(ctx);
-  await button.click();
-  await settle(page);
-  const stepper = ((await page.locator(".bar-stepper strong").textContent()) ?? "").trim();
+  if (direction === "down" && state.downDisabled) direction = "up";
+  if (direction === "up" && state.upDisabled) direction = "down";
+  const disabled = direction === "down" ? state.downDisabled : state.upDisabled;
+  if (disabled) return actionTogglePane(ctx);
+  await page.evaluate(async (index) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.click(".bar-stepper button", index);
+    await sim.finish();
+  }, direction === "down" ? 0 : 1);
+  const stepper = await readText(page, ".bar-stepper strong");
   return `${direction} -> ${stepper}`;
 }
 
 async function actionSaveSection(ctx: ScenarioContext): Promise<string> {
   const page = ctx.session.page;
-  const save = page.locator(".saved-sections .pane-action");
-  if (await save.isDisabled()) return actionMarkLoop(ctx);
-  await saveSection(page);
-  const count = await page.locator(".saved-sections li").count();
+  const disabled = await page.evaluate(() => {
+    const button = document.querySelector(".saved-sections .pane-action") as HTMLButtonElement | null;
+    return Boolean(button?.disabled);
+  });
+  if (disabled) return actionMarkLoop(ctx);
+  const count = await saveSection(page);
   return `sections=${count}`;
 }
 
@@ -243,14 +252,21 @@ async function actionDeleteSection(ctx: ScenarioContext): Promise<string> {
 async function actionPlayPause(ctx: ScenarioContext): Promise<string> {
   const page = ctx.session.page;
   const wasPaused = await page.evaluate(() => (document.querySelector(".video-frame video") as HTMLVideoElement).paused);
-  await page.locator(".play-button").click();
   if (wasPaused) {
-    await page.waitForFunction(() => !(document.querySelector(".video-frame video") as HTMLVideoElement).paused, undefined, { timeout: 5000 });
-    await page.locator(".play-button").click();
-    await page.waitForFunction(() => (document.querySelector(".video-frame video") as HTMLVideoElement).paused, undefined, { timeout: 5000 });
+    await page.evaluate(async () => {
+      const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+      await sim.click(".play-button");
+      await sim.waitFor(() => !(document.querySelector(".video-frame video") as HTMLVideoElement).paused, 5000, "video playing");
+      await sim.click(".play-button");
+      await sim.waitFor(() => (document.querySelector(".video-frame video") as HTMLVideoElement).paused, 5000, "video paused");
+    });
     return "play then pause";
   }
-  await page.waitForFunction(() => (document.querySelector(".video-frame video") as HTMLVideoElement).paused, undefined, { timeout: 5000 });
+  await page.evaluate(async () => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.click(".play-button");
+    await sim.waitFor(() => (document.querySelector(".video-frame video") as HTMLVideoElement).paused, 5000, "video paused");
+  });
   return "pause";
 }
 
@@ -266,8 +282,11 @@ async function actionSeek(ctx: ScenarioContext): Promise<string> {
 async function actionSpeed(ctx: ScenarioContext): Promise<string> {
   const page = ctx.session.page;
   const index = Math.floor(ctx.rng() * SPEED_PRESETS.length);
-  await page.locator(".speed-controls > button").nth(index).click();
-  await page.waitForFunction((target) => document.querySelectorAll(".speed-controls > button")[target]?.getAttribute("aria-pressed") === "true", index, { timeout: 5000 });
+  await page.evaluate(async (target) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.click(".speed-controls > button", target);
+    await sim.waitFor(() => document.querySelectorAll(".speed-controls > button")[target]?.getAttribute("aria-pressed") === "true", 5000, "speed preset");
+  }, index);
   return `${SPEED_PRESETS[index]}x`;
 }
 
@@ -276,22 +295,29 @@ async function actionMeter(ctx: ScenarioContext): Promise<string> {
   await ensurePaneExpanded(page, "tempo");
   const meter = ctx.rng() < 0.5 ? 4 : 3;
   const index = meter === 4 ? 0 : 1;
-  await page.locator(".segmented-control button").nth(index).click();
-  await page.waitForFunction((target) => document.querySelectorAll(".segmented-control button")[target]?.getAttribute("aria-pressed") === "true", index, { timeout: 5000 });
+  await page.evaluate(async (target) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    await sim.click(".segmented-control button", target);
+    await sim.waitFor(() => document.querySelectorAll(".segmented-control button")[target]?.getAttribute("aria-pressed") === "true", 5000, "meter");
+  }, index);
   return `${meter}/4`;
 }
 
 async function actionOffset(ctx: ScenarioContext): Promise<string> {
   const page = ctx.session.page;
   await ensurePaneExpanded(page, "tempo");
-  const buttons = page.locator(".offset-row button");
-  if ((await buttons.count()) === 0) return actionSetBpm(ctx);
   const index = ctx.rng() < 0.5 ? 0 : 1;
-  const before = ((await page.locator(".offset-value").textContent()) ?? "").trim();
-  await buttons.nth(index).click();
-  await settle(page);
-  const after = ((await page.locator(".offset-value").textContent()) ?? "").trim();
-  return `${index === 0 ? "-" : "+"} ${before}->${after}`;
+  const result = await page.evaluate(async (index) => {
+    const sim = (window as unknown as { __sim: SimHelpers }).__sim;
+    if (document.querySelectorAll(".offset-row button").length === 0) return null;
+    const before = (document.querySelector(".offset-value")?.textContent ?? "").trim();
+    await sim.click(".offset-row button", index);
+    await sim.finish();
+    const after = (document.querySelector(".offset-value")?.textContent ?? "").trim();
+    return { before, after };
+  }, index);
+  if (!result) return actionSetBpm(ctx);
+  return `${index === 0 ? "-" : "+"} ${result.before}->${result.after}`;
 }
 
 async function actionSetBpm(ctx: ScenarioContext): Promise<string> {
@@ -303,9 +329,8 @@ async function actionSetBpm(ctx: ScenarioContext): Promise<string> {
 
 async function actionReload(ctx: ScenarioContext): Promise<string> {
   const page = ctx.session.page;
-  await ctx.session.reload({ keepStorage: true });
+  await fastReload(page);
   await waitForRestoredVideo(page);
-  await settle(page);
   return "keepStorage";
 }
 
