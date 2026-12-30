@@ -36,8 +36,8 @@ export function useChoreoController() {
   const selfie = useSelfie({ setError });
   const transport = usePlaybackTransport({ videoRef: playback.videoRef, setIsPlaying: playback.setIsPlaying, setError });
   const analysis = useBeatAnalysis({ videoRef: playback.videoRef, videoUrl, duration: playback.duration, setConfig: practice.setConfig });
-  const openVideoFile = useOpenVideoFile({
-    videoUrl, setVideoUrl, setIdentity, setConfig: practice.setConfig,
+  const { openVideoFile, clearVideo } = useOpenVideoFile({
+    videoUrl, videoRef: playback.videoRef, setVideoUrl, setIdentity, setConfig: practice.setConfig,
     setDuration: playback.setDuration, setCurrentTime: playback.setCurrentTime, setVideoAspect: playback.setVideoAspect,
     loopSeekPendingRef: playback.loopSeekPendingRef, lastReportedTimeRef: playback.lastReportedTimeRef,
     setIsPlaying: playback.setIsPlaying, setAnalysisMessage: analysis.setAnalysisMessage,
@@ -45,7 +45,7 @@ export function useChoreoController() {
   });
   const library = useLibraryStore({ openVideoFile, showOfflineNotice: offline.showOfflineNotice });
   const saving = useOfflineSaving({ store: library, setOfflineNotice: offline.setOfflineNotice, showOfflineNotice: offline.showOfflineNotice });
-  const persistence = useLibraryPersistence(library);
+  const persistence = useLibraryPersistence(library, { id: identity?.key ?? null, clearVideo });
   const openSavedVideo = useSavedVideoOpener({ store: library, openVideoFile, rememberVideo: persistence.rememberVideo, setLibraryOpen: menu.setLibraryOpen, pickerRef });
   const importer = useVideoImport({
     openVideoFile, rememberVideo: persistence.rememberVideo, persistOffline: saving.persistOffline,

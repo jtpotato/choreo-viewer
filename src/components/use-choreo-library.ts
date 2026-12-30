@@ -309,8 +309,14 @@ export function useOfflineSaving(input: {
   return { persistOffline };
 }
 
-export function useLibraryPersistence(store: LibraryStore) {
+export interface CurrentVideoControl {
+  id: string | null;
+  clearVideo: () => void;
+}
+
+export function useLibraryPersistence(store: LibraryStore, currentVideo: CurrentVideoControl) {
   const { libraryRef, sessionFilesRef, offlineIdsRef, setSavedVideos, setOfflineIds, refreshStorageSummary } = store;
+  const { id: currentVideoId, clearVideo } = currentVideo;
   const rememberVideo = useCallback(async (file: File, videoIdentity: VideoIdentity, handle?: FileSystemFileHandle) => {
     sessionFilesRef.current.set(videoIdentity.key, file);
     const existing = libraryRef.current.find((entry) => entry.id === videoIdentity.key);
@@ -331,6 +337,7 @@ export function useLibraryPersistence(store: LibraryStore) {
   }, [libraryRef, sessionFilesRef, setSavedVideos]);
 
   const forgetVideo = useCallback(async (id: string) => {
+    if (currentVideoId === id) clearVideo();
     const entry = libraryRef.current.find((saved) => saved.id === id);
     const next = libraryRef.current.filter((saved) => saved.id !== id);
     libraryRef.current = next;
@@ -342,7 +349,7 @@ export function useLibraryPersistence(store: LibraryStore) {
     setOfflineIds(new Set(offlineIdsRef.current));
     void refreshStorageSummary();
     clearLastVideoKeyIf(id);
-  }, [libraryRef, offlineIdsRef, refreshStorageSummary, sessionFilesRef, setOfflineIds, setSavedVideos]);
+  }, [clearVideo, currentVideoId, libraryRef, offlineIdsRef, refreshStorageSummary, sessionFilesRef, setOfflineIds, setSavedVideos]);
 
   return { rememberVideo, forgetVideo };
 }

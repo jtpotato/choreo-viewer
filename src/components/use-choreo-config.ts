@@ -117,7 +117,6 @@ export function useBeatAnalysis(input: {
   useEffect(() => () => {
     analysisAbortRef.current?.abort();
     analysisAbortRef.current = null;
-    if (videoUrl) URL.revokeObjectURL(videoUrl);
   }, [videoUrl]);
 
   useEffect(() => () => {
@@ -169,6 +168,7 @@ export function useBeatAnalysis(input: {
 
 export function useOpenVideoFile(input: {
   videoUrl: string | null;
+  videoRef: RefObject<HTMLVideoElement | null>;
   setVideoUrl: Dispatch<SetStateAction<string | null>>;
   setIdentity: Dispatch<SetStateAction<VideoIdentity | null>>;
   setConfig: Dispatch<SetStateAction<PracticeConfig>>;
@@ -183,10 +183,19 @@ export function useOpenVideoFile(input: {
   analysisAbortRef: RefObject<AbortController | null>;
   setError: Dispatch<SetStateAction<string>>;
 }) {
-  const { videoUrl, setVideoUrl, setIdentity, setConfig, setDuration, setCurrentTime, setVideoAspect, loopSeekPendingRef, lastReportedTimeRef, setIsPlaying, setAnalysisMessage, setAnalyzing, analysisAbortRef, setError } = input;
-  return useCallback((file: File, videoIdentity: VideoIdentity) => {
+  const { videoUrl, videoRef, setVideoUrl, setIdentity, setConfig, setDuration, setCurrentTime, setVideoAspect, loopSeekPendingRef, lastReportedTimeRef, setIsPlaying, setAnalysisMessage, setAnalyzing, analysisAbortRef, setError } = input;
+  const pendingUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    pendingUrlRef.current = null;
+  }, [videoUrl]);
+  useEffect(() => () => {
     if (videoUrl) URL.revokeObjectURL(videoUrl);
-    setVideoUrl(URL.createObjectURL(file));
+  }, [videoUrl]);
+  const openVideoFile = useCallback((file: File, videoIdentity: VideoIdentity) => {
+    if (pendingUrlRef.current) URL.revokeObjectURL(pendingUrlRef.current);
+    const nextUrl = URL.createObjectURL(file);
+    pendingUrlRef.current = nextUrl;
+    setVideoUrl(nextUrl);
     setIdentity(videoIdentity);
     setConfig(loadConfig(videoIdentity.key, videoIdentity.key.replace("choreo-viewer:v1:", "eightcount:v1:")));
     setDuration(0);
@@ -201,7 +210,34 @@ export function useOpenVideoFile(input: {
     analysisAbortRef.current = null;
     setAnalyzing(false);
     writeLastVideoKey(videoIdentity.key);
-  }, [analysisAbortRef, lastReportedTimeRef, loopSeekPendingRef, setAnalysisMessage, setAnalyzing, setConfig, setCurrentTime, setDuration, setError, setIdentity, setIsPlaying, setVideoAspect, setVideoUrl, videoUrl]);
+  }, [analysisAbortRef, lastReportedTimeRef, loopSeekPendingRef, setAnalysisMessage, setAnalyzing, setConfig, setCurrentTime, setDuration, setError, setIdentity, setIsPlaying, setVideoAspect, setVideoUrl]);
+  const clearVideo = useCallback(() => {
+    const video = videoRef.current;
+    if (video) {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+    if (pendingUrlRef.current) {
+      URL.revokeObjectURL(pendingUrlRef.current);
+      pendingUrlRef.current = null;
+    }
+    setVideoUrl(null);
+    setIdentity(null);
+    setConfig(DEFAULT_CONFIG);
+    setDuration(0);
+    setCurrentTime(0);
+    setVideoAspect(null);
+    loopSeekPendingRef.current = false;
+    lastReportedTimeRef.current = 0;
+    setIsPlaying(false);
+    setAnalysisMessage("");
+    setError("");
+    analysisAbortRef.current?.abort();
+    analysisAbortRef.current = null;
+    setAnalyzing(false);
+  }, [analysisAbortRef, lastReportedTimeRef, loopSeekPendingRef, setAnalysisMessage, setAnalyzing, setConfig, setCurrentTime, setDuration, setError, setIdentity, setIsPlaying, setVideoAspect, setVideoUrl, videoRef]);
+  return { openVideoFile, clearVideo };
 }
 
 export function useTempoMapActions(input: {

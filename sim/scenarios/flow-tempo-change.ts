@@ -68,6 +68,11 @@ async function runDetect(page: Page): Promise<{ status: string; ticks: string[] 
       const status = document.querySelector(".analysis-status");
       return Boolean(status && /Detected|No clear|failed/i.test(status.textContent ?? ""));
     }, 120000, "tempo analysis");
+    await sim.waitFor(() => {
+      const status = document.querySelector(".analysis-status")?.textContent ?? "";
+      const input = document.querySelector('input[aria-label="Tempo in beats per minute"]') as HTMLInputElement | null;
+      return !/Detected/.test(status) || Boolean(input && input.value !== "");
+    }, 5000, "detected bpm input");
   });
   const ui = await readTempoUi(page);
   assert.match(ui.status, /^Detected 120(\.\d+)? BPM · 2 tempo changes$/, `unexpected analysis status: ${ui.status}`);
