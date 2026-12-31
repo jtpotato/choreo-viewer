@@ -1,9 +1,10 @@
-export type WorkerJobType = "decode" | "envelope" | "analyze";
-
-export interface WorkerJob {
-  type: WorkerJobType;
-  [key: string]: unknown;
-}
+import type {
+  WorkerJob,
+  WorkerJobOf,
+  WorkerReply,
+  WorkerRequest,
+  WorkerResultMap,
+} from "./tempo-worker-protocol";
 
 export interface WorkerRequestOptions {
   transfer?: Transferable[];
@@ -15,13 +16,6 @@ export type WorkerOutcome<T> =
   | { status: "ok"; result: T }
   | { status: "error" }
   | { status: "aborted" };
-
-interface WorkerReply {
-  type?: string;
-  id?: number;
-  fraction?: number;
-  result?: unknown;
-}
 
 interface IdleWorker {
   worker: Worker;
@@ -83,20 +77,21 @@ function discardWorker(worker: Worker): void {
 
 type Finish<T> = (outcome: WorkerOutcome<T>, keepWorker: boolean) => void;
 
-function handleReply<T>(reply: WorkerReply, id: number, options: WorkerRequestOptions, finish: Finish<T>): void {
+function handleReply<R>(reply: WorkerReply<R> | null, id: number, options: WorkerRequestOptions, finish: Finish<R>): void {
   if (!reply || reply.id !== id) return;
   if (reply.type === "progress") {
-    if (typeof reply.fraction === "number") options.onProgress?.(reply.fraction);
+    options.onProgress?.(reply.fraction);
     return;
   }
-  if (reply.type === "done") finish({ status: "ok", result: reply.result as T }, true);
+  if (reply.type === "done") finish({ status: "ok", result: reply.result }, true);
   else finish({ status: "error" }, false);
 }
 
-export function runWorkerJob<T>(
-  job: WorkerJob,
+export function runWorkerJob<J extends WorkerJob>(
+  job: J & Record<Exclude<keyof J, keyof WorkerJobOf<J["type"]>>, never>,
   options: WorkerRequestOptions = {},
-): Promise<WorkerOutcome<T>> {
+): Promise<WorkerOutcome<WorkerResultMap[J["type"]]>> {
+  type Result = WorkerResultMap[J["type"]];
   if (options.signal?.aborted) return Promise.resolve({ status: "aborted" });
   const worker = acquireWorker();
   if (!worker) return Promise.resolve({ status: "error" });
@@ -105,7 +100,7 @@ export function runWorkerJob<T>(
   return new Promise((resolve) => {
     let settled = false;
     let onAbort: () => void = () => undefined;
-    const finish: Finish<T> = (outcome, keepWorker) => {
+    const finish: Finish<Result> = (outcome, keepWorker) => {
       if (settled) return;
       settled = true;
       options.signal?.removeEventListener("abort", onAbort);
@@ -114,11 +109,14 @@ export function runWorkerJob<T>(
       resolve(outcome);
     };
     onAbort = () => finish({ status: "aborted" }, false);
-    worker.onmessage = (event: MessageEvent) => handleReply<T>(event.data as WorkerReply, id, options, finish);
+    worker.onmessage = (event: MessageEvent) => {
+      handleReply<Result>(event.data as WorkerReply<Result> | null, id, options, finish);
+    };
     worker.onerror = () => finish({ status: "error" }, false);
     options.signal?.addEventListener("abort", onAbort, { once: true });
+    const request: WorkerRequest = { ...job, id };
     try {
-      worker.postMessage({ ...job, id }, options.transfer ?? []);
+      worker.postMessage(request, options.transfer ?? []);
     } catch {
       finish({ status: "error" }, false);
     }

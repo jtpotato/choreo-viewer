@@ -1,65 +1,31 @@
 import { analyzeEnvelopeGenerator } from "./tempo-analyze";
+import {
+  createResampler,
+  processResamplerChunk,
+  type ResamplerState,
+} from "./tempo-decode-plan";
 import { onsetEnvelopeGenerator } from "./tempo-envelope";
 import { driveSync } from "./tempo-scheduler";
-import type { OnsetEnvelope, TempoAnalysis } from "./tempo-types";
+import type {
+  DecodeJob,
+  WorkerDoneReply,
+  WorkerErrorReply,
+  WorkerJobType,
+  WorkerProgressReply,
+  WorkerReply,
+  WorkerRequest,
+  WorkerRequestOf,
+  WorkerResultMap,
+} from "./tempo-worker-protocol";
 
 interface WorkerScope {
-  postMessage(message: unknown, transfer?: Transferable[]): void;
+  postMessage(message: WorkerReply<unknown>, transfer?: Transferable[]): void;
   onmessage: ((event: MessageEvent) => void) | null;
 }
 
-interface DecodeJob {
-  type: "decode";
-  id: number;
-  bytes: ArrayBuffer;
-  offsets: Uint32Array;
-  sizes: Uint32Array;
-  durations: Uint32Array;
-  codec: string;
-  sampleRate: number;
-  channels: number;
-  description: Uint8Array | null;
-  timescale: number;
-  frameSize: number;
-  firstSample: number;
-  origin: number;
-  outStart: number;
-  outEnd: number;
-  ratio: number;
-  integerStep: number;
-}
-
-interface EnvelopeJob {
-  type: "envelope";
-  id: number;
-  samples: Float32Array;
-  sampleRate: number;
-  duration: number;
-}
-
-interface AnalyzeJob {
-  type: "analyze";
-  id: number;
-  envelope: OnsetEnvelope;
-  duration: number;
-}
-
-type WorkerJob = DecodeJob | EnvelopeJob | AnalyzeJob;
-
 interface DecodeState {
   jobId: number;
-  origin: number;
-  ratio: number;
-  integerStep: number;
-  out: Float32Array;
-  outStart: number;
-  outEnd: number;
-  outLen: number;
-  outIdx: number;
-  windowStart: number;
-  windowEnd: number;
-  acc: number;
-  sampleIndex: number;
+  resampler: ResamplerState;
   decodedFrames: number;
   expectedFrames: number;
   mono: Float32Array;
@@ -75,29 +41,35 @@ const DECODE_QUEUE_LIMIT = 64;
 const PROGRESS_INTERVAL_MS = 60;
 
 function postProgress(id: number, fraction: number): void {
-  scope.postMessage({ type: "progress", id, fraction });
+  const reply: WorkerProgressReply = { type: "progress", id, fraction };
+  scope.postMessage(reply);
 }
 
 function postError(id: number, error: unknown): void {
-  scope.postMessage({ type: "error", id, message: error instanceof Error ? error.message : String(error) });
+  const reply: WorkerErrorReply = { type: "error", id, message: error instanceof Error ? error.message : String(error) };
+  scope.postMessage(reply);
 }
 
-function createDecodeState(job: DecodeJob): DecodeState {
-  const outLen = job.outEnd - job.outStart;
-  const state: DecodeState = {
+function postDone<K extends WorkerJobType>(
+  job: WorkerRequestOf<K>,
+  result: WorkerResultMap[K],
+  transfer?: Transferable[],
+): void {
+  const reply: WorkerDoneReply<WorkerResultMap[K]> = { type: "done", id: job.id, result };
+  scope.postMessage(reply, transfer);
+}
+
+function createDecodeState(job: WorkerRequestOf<"decode">): DecodeState {
+  return {
     jobId: job.id,
-    origin: job.origin,
-    ratio: job.ratio,
-    integerStep: job.integerStep,
-    out: new Float32Array(outLen),
-    outStart: job.outStart,
-    outEnd: job.outEnd,
-    outLen,
-    outIdx: 0,
-    windowStart: 0,
-    windowEnd: 0,
-    acc: 0,
-    sampleIndex: job.firstSample,
+    resampler: createResampler({
+      origin: job.origin,
+      ratio: job.ratio,
+      integerStep: job.integerStep,
+      firstSample: job.firstSample,
+      outStart: job.outStart,
+      outEnd: job.outEnd,
+    }),
     decodedFrames: 0,
     expectedFrames: job.offsets.length * job.frameSize,
     mono: new Float32Array(0),
@@ -106,8 +78,6 @@ function createDecodeState(job: DecodeJob): DecodeState {
     error: null,
     lastProgressAt: 0,
   };
-  setWindow(state, 0);
-  return state;
 }
 
 function copyPlane(data: AudioData, planeIndex: number, dest: Float32Array, frames: number): void {
@@ -138,82 +108,6 @@ function readMono(data: AudioData, state: DecodeState, frames: number): Float32A
   return state.mono;
 }
 
-function processDirect(mono: Float32Array, frames: number, state: DecodeState): void {
-  const start = state.sampleIndex;
-  const end = start + frames;
-  const targetStart = state.origin + state.outStart;
-  const targetEnd = state.origin + state.outEnd;
-  const from = Math.max(start, targetStart);
-  const to = Math.min(end, targetEnd);
-  if (to > from) state.out.set(mono.subarray(from - start, to - start), from - targetStart);
-  state.sampleIndex = end;
-}
-
-function processIntegerFour(mono: Float32Array, frames: number, state: DecodeState): void {
-  const base = (state.sampleIndex - state.origin) / 4;
-  const count = frames / 4;
-  for (let window = 0; window < count; window += 1) {
-    const outIndex = base + window;
-    if (outIndex < state.outStart || outIndex >= state.outEnd) continue;
-    const offset = window * 4;
-    const sum = (mono[offset] ?? 0) + (mono[offset + 1] ?? 0) + (mono[offset + 2] ?? 0) + (mono[offset + 3] ?? 0);
-    state.out[outIndex - state.outStart] = sum * 0.25;
-  }
-  state.sampleIndex += count * 4;
-}
-
-function processIntegerGeneric(mono: Float32Array, frames: number, state: DecodeState): void {
-  const step = state.integerStep;
-  if (frames % step !== 0) throw new Error("unaligned integer resample");
-  const base = (state.sampleIndex - state.origin) / step;
-  const count = frames / step;
-  for (let window = 0; window < count; window += 1) {
-    const outIndex = base + window;
-    if (outIndex < state.outStart || outIndex >= state.outEnd) continue;
-    let sum = 0;
-    const offset = window * step;
-    for (let index = 0; index < step; index += 1) sum += mono[offset + index] ?? 0;
-    state.out[outIndex - state.outStart] = sum / step;
-  }
-  state.sampleIndex += count * step;
-}
-
-function accumulateOverlap(state: DecodeState, sample: number, sampleStart: number, sampleEnd: number): void {
-  const low = sampleStart > state.windowStart ? sampleStart : state.windowStart;
-  const high = sampleEnd < state.windowEnd ? sampleEnd : state.windowEnd;
-  if (high > low) state.acc += sample * (high - low);
-}
-
-const WINDOW_EPSILON = 1e-6;
-
-function setWindow(state: DecodeState, outIdx: number): void {
-  const n = state.outStart + outIdx;
-  state.windowStart = state.origin + n * state.ratio;
-  state.windowEnd = state.origin + (n + 1) * state.ratio;
-}
-
-function processFractionalSample(state: DecodeState, sample: number, sampleStart: number, sampleEnd: number): void {
-  if (sampleEnd <= state.windowStart || state.outIdx >= state.outLen) return;
-  accumulateOverlap(state, sample, sampleStart, sampleEnd);
-  while (state.outIdx < state.outLen && sampleEnd >= state.windowEnd - WINDOW_EPSILON) {
-    state.out[state.outIdx] = state.acc / state.ratio;
-    state.outIdx += 1;
-    state.acc = 0;
-    if (state.outIdx >= state.outLen) return;
-    setWindow(state, state.outIdx);
-    accumulateOverlap(state, sample, sampleStart, sampleEnd);
-  }
-}
-
-function processFractional(mono: Float32Array, frames: number, state: DecodeState): void {
-  for (let index = 0; index < frames; index += 1) {
-    const sampleStart = state.sampleIndex;
-    const sampleEnd = sampleStart + 1;
-    state.sampleIndex = sampleEnd;
-    processFractionalSample(state, mono[index] ?? 0, sampleStart, sampleEnd);
-  }
-}
-
 function emitDecodeProgress(state: DecodeState): void {
   const now = performance.now();
   if (now - state.lastProgressAt < PROGRESS_INTERVAL_MS) return;
@@ -228,10 +122,7 @@ function processAudioData(data: AudioData, state: DecodeState): void {
     ensureScratch(state, frames, data.numberOfChannels);
     const mono = readMono(data, state, frames);
     state.decodedFrames += frames;
-    if (state.ratio <= 1) processDirect(mono, frames, state);
-    else if (state.integerStep === 4) processIntegerFour(mono, frames, state);
-    else if (state.integerStep > 0) processIntegerGeneric(mono, frames, state);
-    else processFractional(mono, frames, state);
+    processResamplerChunk(state.resampler, mono, frames);
     emitDecodeProgress(state);
   } catch (error) {
     state.error = error;
@@ -302,16 +193,19 @@ function createDecoder(job: DecodeJob, state: DecodeState, onFailure: (error: un
 }
 
 function validateDecodeOutput(job: DecodeJob, state: DecodeState): void {
+  const resampler = state.resampler;
   if (state.error) throw state.error;
   if (state.decodedFrames !== state.expectedFrames) throw new Error("decoded frame count mismatch");
-  if (job.ratio <= 1 && state.sampleIndex < job.origin + job.outEnd) throw new Error("direct output incomplete");
-  if (job.integerStep > 0 && state.sampleIndex < job.origin + job.outEnd * job.integerStep) {
+  if (job.ratio <= 1 && resampler.sampleIndex < job.origin + job.outEnd) throw new Error("direct output incomplete");
+  if (job.integerStep > 0 && resampler.sampleIndex < job.origin + job.outEnd * job.integerStep) {
     throw new Error("resample output incomplete");
   }
-  if (job.ratio > 1 && job.integerStep === 0 && state.outIdx !== state.outLen) throw new Error("resample output incomplete");
+  if (job.ratio > 1 && job.integerStep === 0 && resampler.outIdx !== resampler.outLen) {
+    throw new Error("resample output incomplete");
+  }
 }
 
-async function decodeChunk(job: DecodeJob): Promise<Float32Array> {
+async function decodeChunk(job: WorkerRequestOf<"decode">): Promise<Float32Array> {
   if (typeof AudioDecoder === "undefined") throw new Error("AudioDecoder unavailable");
   const state = createDecodeState(job);
   let rejectFailure: (error: unknown) => void = () => undefined;
@@ -327,13 +221,13 @@ async function decodeChunk(job: DecodeJob): Promise<Float32Array> {
     if (decoder.state !== "closed") decoder.close();
   }
   validateDecodeOutput(job, state);
-  return state.out;
+  return state.resampler.out;
 }
 
-async function runDecodeJob(job: DecodeJob): Promise<void> {
+async function runDecodeJob(job: WorkerRequestOf<"decode">): Promise<void> {
   try {
     const samples = await decodeChunk(job);
-    scope.postMessage({ type: "done", id: job.id, result: { samples } }, [samples.buffer as ArrayBuffer]);
+    postDone(job, { samples }, [samples.buffer as ArrayBuffer]);
   } catch (error) {
     postError(job.id, error);
   }
@@ -349,14 +243,14 @@ function createThrottledProgress(id: number): (fraction: number) => void {
   };
 }
 
-function runEnvelopeJob(job: EnvelopeJob): void {
+function runEnvelopeJob(job: WorkerRequestOf<"envelope">): void {
   try {
     const envelope = driveSync(
       onsetEnvelopeGenerator(job.samples, job.sampleRate, job.duration, {
         onProgress: createThrottledProgress(job.id),
       }),
     );
-    scope.postMessage({ type: "done", id: job.id, result: envelope }, [
+    postDone(job, envelope, [
       envelope.values.buffer as ArrayBuffer,
       envelope.level.buffer as ArrayBuffer,
     ]);
@@ -365,27 +259,27 @@ function runEnvelopeJob(job: EnvelopeJob): void {
   }
 }
 
-function runAnalyzeJob(job: AnalyzeJob): void {
+function runAnalyzeJob(job: WorkerRequestOf<"analyze">): void {
   try {
     const analysis = driveSync(
       analyzeEnvelopeGenerator(job.envelope, job.duration, {
         onProgress: createThrottledProgress(job.id),
       }),
     );
-    scope.postMessage({ type: "done", id: job.id, result: analysis as TempoAnalysis | null });
+    postDone(job, analysis);
   } catch (error) {
     postError(job.id, error);
   }
 }
 
-function dispatch(message: WorkerJob): void {
+function dispatch(message: WorkerRequest): void {
   if (message.type === "decode") void runDecodeJob(message);
   else if (message.type === "envelope") runEnvelopeJob(message);
   else runAnalyzeJob(message);
 }
 
 scope.onmessage = (event: MessageEvent) => {
-  const message = event.data as WorkerJob | null;
+  const message = event.data as WorkerRequest | null;
   if (!message || typeof message !== "object") return;
   dispatch(message);
 };

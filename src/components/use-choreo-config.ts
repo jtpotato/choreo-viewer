@@ -8,7 +8,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
-import { analyzeTempo, type TempoAnalysis } from "@/lib/beat-detector";
+import { analyzeTempo, type TempoAnalysis } from "@/lib/tempo-analysis";
 import { loadConfig, saveConfig } from "@/lib/config-store";
 import {
   beatIndexToTime,

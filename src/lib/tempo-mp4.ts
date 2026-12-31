@@ -45,7 +45,7 @@ interface SampleTables {
 const ASC_RATES = [
   96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
 ];
-const ASC_CHANNELS = [0, 1, 2, 3, 4, 5, 6, 8];
+const ASC_CHANNELS: Array<number | null> = [null, 1, 2, 3, 4, 5, 6, 8];
 
 function readFourcc(view: DataView, offset: number): string {
   return String.fromCharCode(
@@ -96,36 +96,53 @@ interface EsdsCursor {
   offset: number;
 }
 
-function readDescriptorLength(view: DataView, cursor: EsdsCursor): number {
+function readDescriptorLength(view: DataView, cursor: EsdsCursor, end: number): number | null {
   let length = 0;
   for (let index = 0; index < 4; index += 1) {
+    if (cursor.offset >= end) return null;
     const byte = view.getUint8(cursor.offset);
     cursor.offset += 1;
     length = (length << 7) | (byte & 0x7f);
-    if ((byte & 0x80) === 0) break;
+    if ((byte & 0x80) === 0) return length;
   }
-  return length;
+  return null;
 }
 
-function skipEsDescriptorHeader(view: DataView, cursor: EsdsCursor): void {
+function skipEsDescriptorHeader(view: DataView, cursor: EsdsCursor, end: number): boolean {
+  if (cursor.offset + 3 > end) return false;
   const flags = view.getUint8(cursor.offset + 2);
   cursor.offset += 3;
   if (flags & 0x80) cursor.offset += 2;
-  if (flags & 0x40) cursor.offset += 1 + view.getUint8(cursor.offset);
+  if (flags & 0x40) {
+    if (cursor.offset >= end) return false;
+    cursor.offset += 1 + view.getUint8(cursor.offset);
+  }
   if (flags & 0x20) cursor.offset += 2;
+  return cursor.offset <= end;
 }
 
 function parseEsds(view: DataView, buffer: ArrayBuffer, start: number, end: number): Uint8Array | null {
   const cursor: EsdsCursor = { offset: start + 4 };
-  while (cursor.offset < end) {
+  let limit = end;
+  while (cursor.offset < limit) {
     const tag = view.getUint8(cursor.offset);
     cursor.offset += 1;
-    const length = readDescriptorLength(view, cursor);
+    const length = readDescriptorLength(view, cursor, limit);
+    if (length === null) return null;
     const next = cursor.offset + length;
-    if (tag === 0x03) skipEsDescriptorHeader(view, cursor);
-    else if (tag === 0x04) cursor.offset += 13;
-    else if (tag === 0x05) return new Uint8Array(buffer.slice(cursor.offset, next));
-    else cursor.offset = next;
+    if (next > limit) return null;
+    if (tag === 0x03) {
+      if (!skipEsDescriptorHeader(view, cursor, next)) return null;
+      limit = next;
+    } else if (tag === 0x04) {
+      cursor.offset += 13;
+      if (cursor.offset > next) return null;
+      limit = next;
+    } else if (tag === 0x05) {
+      return new Uint8Array(buffer.slice(cursor.offset, next));
+    } else {
+      cursor.offset = next;
+    }
   }
   return null;
 }
@@ -222,15 +239,17 @@ function parseStsc(view: DataView, box: Box): StscEntry[] | null {
   return entries;
 }
 
-function parseStsz(view: DataView, box: Box): { sampleCount: number; sizes: Uint32Array } | null {
+function parseStsz(view: DataView, box: Box, byteLength: number): { sampleCount: number; sizes: Uint32Array } | null {
   const uniformSize = view.getUint32(box.dataStart + 4);
   const sampleCount = view.getUint32(box.dataStart + 8);
-  const sizes = new Uint32Array(sampleCount);
   if (uniformSize > 0) {
-    sizes.fill(uniformSize);
-    return { sampleCount, sizes };
+    if (sampleCount * uniformSize > byteLength) return null;
+    const uniform = new Uint32Array(sampleCount);
+    uniform.fill(uniformSize);
+    return { sampleCount, sizes: uniform };
   }
   if (box.dataStart + 12 + sampleCount * 4 > box.end) return null;
+  const sizes = new Uint32Array(sampleCount);
   let offset = box.dataStart + 12;
   for (let index = 0; index < sampleCount; index += 1) {
     sizes[index] = view.getUint32(offset);
@@ -290,7 +309,7 @@ function readSampleTables(view: DataView, buffer: ArrayBuffer, stbl: Box): Sampl
   const stszBox = findBox(view, stbl.dataStart, stbl.end, "stsz");
   if (!stts || !stscBox || !stszBox) return null;
   const stsc = parseStsc(view, stscBox);
-  const sizeInfo = parseStsz(view, stszBox);
+  const sizeInfo = parseStsz(view, stszBox, buffer.byteLength);
   const chunkOffsets = parseChunkOffsets(view, stbl.dataStart, stbl.end);
   if (!stsc || !sizeInfo || !chunkOffsets || sizeInfo.sampleCount <= 0) return null;
   const durations = parseStts(view, stts, sizeInfo.sampleCount);
