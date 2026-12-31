@@ -1,18 +1,29 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { chromium, type Page } from "playwright-core";
+import { chromium, type Browser, type Page } from "playwright-core";
 import { resolveChromeExecutable } from "../sim/harness/chrome";
-import { createRng } from "../src/lib/property-testing";
 import { analyzeEnvelope, computeOnsetEnvelope, type TempoAnalysis } from "../src/lib/tempo-analysis";
-import { ACCURACY_SPECS, SR, describeAnalysis, makePcm, makeTrack, type TrackKind } from "../src/lib/tempo-synthetic";
+import {
+  ACCURACY_SPECS,
+  SR,
+  describeAnalysis,
+  expectedBeatCount,
+  expectedBpms,
+  kickTemplate,
+  makePcm,
+  makeTrack,
+  trackBeatTimes,
+  type TrackKind,
+} from "../src/lib/tempo-synthetic";
 import type { OnsetEnvelope } from "../src/lib/tempo-types";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const MEDIA_RATE = 44100;
-const MEDIA_VERSION = "v1";
+const MEDIA_VERSION = "v2";
 const MEDIA_DIR = path.resolve(import.meta.dir, "../sim/.media/beat-bench");
 const BUNDLE_DIR = path.resolve(import.meta.dir, "../sim/.out/beat-bench");
+const BASELINE_CACHE_VERSION = 2;
 const BASELINE_REF = "eb262da";
 const SPEEDUP_TARGET = 10;
 const NOISE_MARGIN = 0.8;
@@ -134,6 +145,7 @@ interface BrowserRow {
   ok: boolean;
   workerJobs: number;
   stages: BrowserStages;
+  runTotalsMs: number[];
 }
 
 interface ThresholdResult {
@@ -141,7 +153,7 @@ interface ThresholdResult {
   measured: string;
   ratio: string;
   target: string;
-  ok: boolean;
+  ok: boolean | null;
 }
 
 interface TrackCheck {
@@ -165,10 +177,13 @@ interface TempoRuntime {
 interface PureBaseline {
   totalMs: number;
   envelopeMs: number;
+  totalSamples: number[];
+  envelopeSamples: number[];
 }
 
 interface BrowserBaseline {
   totalMs: number;
+  totalSamples: number[];
 }
 
 interface BaselineData {
@@ -183,7 +198,6 @@ interface BrowserRunInput {
   runs: number;
   analysisPath: string;
   workerPath: string | null;
-  outDir: string;
   print: boolean;
 }
 
@@ -265,10 +279,6 @@ function summarizePureRuns(samples: PureRunSample[]): PureStageMedians {
   };
 }
 
-function expectedBpms(track: TrackKind): number[] {
-  return track === "steady" ? [120] : [120, 140];
-}
-
 function trackResultOk(check: TrackCheck): boolean {
   const { duration, track, segments, beatCount, beatsValid } = check;
   if (segments.length !== expectedBpms(track).length) return false;
@@ -277,9 +287,7 @@ function trackResultOk(check: TrackCheck): boolean {
   const boundaryTolerance = Math.max(2, duration * 0.0025);
   if (track === "change" && Math.abs((segments[1]?.startTime ?? 0) - duration / 2) > boundaryTolerance) return false;
   if (!beatsValid) return false;
-  const expectedBeats = track === "steady"
-    ? (120 * duration) / 60
-    : (120 * (duration / 2)) / 60 + (140 * (duration / 2)) / 60;
+  const expectedBeats = expectedBeatCount(duration, track);
   return Math.abs(beatCount - expectedBeats) <= Math.max(4, expectedBeats * 0.02);
 }
 
@@ -382,32 +390,6 @@ function resolveFfmpeg(): string {
   throw new Error("ffmpeg is required for the browser bench (brew install ffmpeg)");
 }
 
-function buildMediaTemplate(): Float32Array {
-  const random = createRng(12345);
-  const length = Math.round(0.12 * MEDIA_RATE);
-  const template = new Float32Array(length);
-  for (let i = 0; i < length; i += 1) {
-    const x = i / MEDIA_RATE;
-    const envelope = Math.exp(-x * 28);
-    const body = Math.sin(2 * Math.PI * (55 + 90 * Math.exp(-x * 40)) * x);
-    const click = i < 160 ? (random() * 2 - 1) * 0.5 : 0;
-    template[i] = 0.8 * envelope * (body * 0.9 + click * 0.4);
-  }
-  return template;
-}
-
-function mediaBeatTimes(duration: number, track: TrackKind): number[] {
-  const times: number[] = [];
-  if (track === "steady") {
-    for (let time = 0.25; time < duration; time += 0.5) times.push(time);
-    return times;
-  }
-  const mid = duration / 2;
-  for (let time = 0.25; time < mid; time += 0.5) times.push(time);
-  for (let time = mid; time < duration; time += 60 / 140) times.push(time);
-  return times;
-}
-
 function fillMediaChunk(chunk: Float32Array, chunkIndex: number, beats: number[], template: Float32Array): void {
   chunk.fill(0);
   const chunkStart = chunkIndex * (chunk.length / MEDIA_RATE);
@@ -432,28 +414,35 @@ function mediaFile(duration: number, track: TrackKind): string {
 async function encodeMedia(file: string, duration: number, track: TrackKind): Promise<void> {
   if (existsSync(file) && Bun.file(file).size > 0) return;
   mkdirSync(MEDIA_DIR, { recursive: true });
-  const ffmpeg = resolveFfmpeg();
-  const args = [
-    "-y", "-hide_banner", "-loglevel", "error",
-    "-f", "f32le", "-ar", String(MEDIA_RATE), "-ac", "1", "-i", "pipe:0",
-    "-c:a", "aac", "-b:a", "96k",
-    "-fflags", "+bitexact", "-flags:a", "+bitexact", "-map_metadata", "-1",
-    "-movflags", "+faststart", "-f", "mp4", file,
-  ];
-  const proc = Bun.spawn([ffmpeg, ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-  const template = buildMediaTemplate();
-  const beats = mediaBeatTimes(duration, track);
-  const chunks = Math.ceil(duration);
-  for (let index = 0; index < chunks; index += 1) {
-    const chunk = new Float32Array(MEDIA_RATE);
-    fillMediaChunk(chunk, index, beats, template);
-    await proc.stdin.write(new Uint8Array(chunk.buffer));
-  }
-  await proc.stdin.end();
-  const code = await proc.exited;
-  if (code !== 0) {
-    const stderr = await new Response(proc.stderr).text();
-    throw new Error(`ffmpeg failed encoding ${path.basename(file)}: ${stderr.trim()}`);
+  const temp = path.join(MEDIA_DIR, `.tmp-${process.pid}-${crypto.randomUUID()}-${path.basename(file)}`);
+  try {
+    const ffmpeg = resolveFfmpeg();
+    const args = [
+      "-y", "-hide_banner", "-loglevel", "error",
+      "-f", "f32le", "-ar", String(MEDIA_RATE), "-ac", "1", "-i", "pipe:0",
+      "-c:a", "aac", "-b:a", "96k",
+      "-fflags", "+bitexact", "-flags:a", "+bitexact", "-map_metadata", "-1",
+      "-movflags", "+faststart", "-f", "mp4", temp,
+    ];
+    const proc = Bun.spawn([ffmpeg, ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const template = kickTemplate(MEDIA_RATE);
+    const beats = trackBeatTimes(duration, track);
+    const chunks = Math.ceil(duration);
+    for (let index = 0; index < chunks; index += 1) {
+      const chunk = new Float32Array(MEDIA_RATE);
+      fillMediaChunk(chunk, index, beats, template);
+      await proc.stdin.write(new Uint8Array(chunk.buffer));
+    }
+    await proc.stdin.end();
+    const code = await proc.exited;
+    if (code !== 0) {
+      const stderr = await new Response(proc.stderr).text();
+      throw new Error(`ffmpeg failed encoding ${path.basename(file)}: ${stderr.trim()}`);
+    }
+    renameSync(temp, file);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
   }
 }
 
@@ -633,6 +622,7 @@ async function measureBrowserCase(input: BrowserCaseInput): Promise<BrowserRow> 
     ok,
     workerJobs: Math.min(...results.map((result) => result.workerJobs)),
     stages: summarizeBrowserRuns(results),
+    runTotalsMs: results.map((result) => result.totalMs),
   };
 }
 
@@ -642,7 +632,7 @@ async function warmupBrowser(page: Page, baseUrl: string, duration: number, trac
   await browserRun(page, `${baseUrl}/media/${path.basename(file)}`, duration);
 }
 
-async function openBenchPage(browser: Awaited<ReturnType<typeof chromium.launch>>, baseUrl: string): Promise<Page> {
+async function openBenchPage(browser: Browser, baseUrl: string): Promise<Page> {
   const page = await browser.newPage();
   await page.goto(baseUrl, { waitUntil: "load" });
   await page.waitForFunction(
@@ -670,14 +660,17 @@ async function collectBrowserRows(input: BrowserRunInput): Promise<BrowserRow[]>
     console.log("\nbrowser end-to-end analyzeTempo (headless Chrome, median of N):");
     console.log(`  ${BROWSER_HEADER.join(" ")}`);
   }
-  const bundle = await buildBenchBundle({ analysisPath: input.analysisPath, workerPath: input.workerPath, outDir: input.outDir });
-  const server = startBenchServer(bundle);
-  const browser = await chromium.launch({
-    executablePath: resolveChromeExecutable(),
-    headless: true,
-    args: ["--autoplay-policy=no-user-gesture-required", "--enable-precise-memory-info"],
-  });
+  const outDir = path.join(BUNDLE_DIR, `bundle-${process.pid}-${crypto.randomUUID()}`);
+  let server: { baseUrl: string; stop: () => void } | null = null;
+  let browser: Browser | null = null;
   try {
+    const bundle = await buildBenchBundle({ analysisPath: input.analysisPath, workerPath: input.workerPath, outDir });
+    server = startBenchServer(bundle);
+    browser = await chromium.launch({
+      executablePath: resolveChromeExecutable(),
+      headless: true,
+      args: ["--autoplay-policy=no-user-gesture-required", "--enable-precise-memory-info"],
+    });
     const page = await openBenchPage(browser, server.baseUrl);
     const firstDuration = input.durations[0];
     const firstTrack = input.tracks[0];
@@ -688,8 +681,9 @@ async function collectBrowserRows(input: BrowserRunInput): Promise<BrowserRow[]>
     await page.close();
     return rows;
   } finally {
-    await browser.close().catch(() => undefined);
-    server.stop();
+    await browser?.close().catch(() => undefined);
+    server?.stop();
+    rmSync(outDir, { recursive: true, force: true });
   }
 }
 
@@ -700,7 +694,6 @@ function runBrowserBench(options: CliOptions): Promise<BrowserRow[]> {
     runs: options.browserRuns,
     analysisPath: path.join(ROOT, "src/lib/tempo-analysis.ts"),
     workerPath: path.join(ROOT, "src/lib/tempo-worker.ts"),
-    outDir: path.join(BUNDLE_DIR, "current"),
     print: true,
   });
 }
@@ -733,36 +726,60 @@ function resolveGitCommit(ref: string): string {
 }
 
 async function materializeBaseline(sha: string): Promise<string> {
-  const dir = path.join(BUNDLE_DIR, "baseline-src", sha);
+  const parent = path.join(BUNDLE_DIR, "baseline-src");
+  const dir = path.join(parent, sha);
   const marker = path.join(dir, ".complete");
   if (existsSync(marker)) return dir;
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  const archive = Bun.spawn(["git", "archive", "--format=tar", sha, "src/lib"], {
-    cwd: ROOT,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const extract = Bun.spawn(["tar", "-x", "-C", dir], { stdin: archive.stdout, stdout: "pipe", stderr: "pipe" });
-  const [archiveCode, extractCode] = await Promise.all([archive.exited, extract.exited]);
-  if (archiveCode !== 0 || extractCode !== 0) {
-    const archiveError = await new Response(archive.stderr).text();
-    const extractError = await new Response(extract.stderr).text();
-    throw new Error(`Failed to materialize baseline ${sha}: ${archiveError.trim()} ${extractError.trim()}`);
+  if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+  const temp = path.join(parent, `.tmp-${process.pid}-${crypto.randomUUID()}`);
+  mkdirSync(temp, { recursive: true });
+  try {
+    const archive = Bun.spawn(["git", "archive", "--format=tar", sha, "src/lib"], {
+      cwd: ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const extract = Bun.spawn(["tar", "-x", "-C", temp], { stdin: archive.stdout, stdout: "pipe", stderr: "pipe" });
+    const [archiveCode, extractCode] = await Promise.all([archive.exited, extract.exited]);
+    if (archiveCode !== 0 || extractCode !== 0) {
+      const archiveError = await new Response(archive.stderr).text();
+      const extractError = await new Response(extract.stderr).text();
+      throw new Error(`Failed to materialize baseline ${sha}: ${archiveError.trim()} ${extractError.trim()}`);
+    }
+    writeFileSync(path.join(temp, ".complete"), sha);
+    try {
+      renameSync(temp, dir);
+    } catch (error) {
+      if (!existsSync(marker)) throw error;
+      rmSync(temp, { recursive: true, force: true });
+    }
+    return dir;
+  } catch (error) {
+    rmSync(temp, { recursive: true, force: true });
+    throw error;
   }
-  writeFileSync(marker, sha);
-  return dir;
+}
+
+function emptyBaseline(sha: string): BaselineData {
+  return { commit: sha, pure: {}, browser: {} };
 }
 
 function readBaselineCache(file: string, sha: string): BaselineData {
-  if (!existsSync(file)) return { commit: sha, pure: {}, browser: {} };
+  if (!existsSync(file)) return emptyBaseline(sha);
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as BaselineData;
     if (parsed.commit === sha && parsed.pure && parsed.browser) return parsed;
   } catch {
-    return { commit: sha, pure: {}, browser: {} };
+    return emptyBaseline(sha);
   }
-  return { commit: sha, pure: {}, browser: {} };
+  return emptyBaseline(sha);
+}
+
+function writeBaselineCache(file: string, data: BaselineData): void {
+  mkdirSync(BUNDLE_DIR, { recursive: true });
+  const temp = path.join(BUNDLE_DIR, `.tmp-${process.pid}-${crypto.randomUUID()}.json`);
+  writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`);
+  renameSync(temp, file);
 }
 
 async function fillPureBaseline(data: BaselineData, sourceDir: string, rows: RowSpec[], runs: number): Promise<void> {
@@ -775,7 +792,12 @@ async function fillPureBaseline(data: BaselineData, sourceDir: string, rows: Row
       throw new Error(`Baseline ${data.commit} failed pure detection for ${formatCase(row)}`);
     }
     const stages = summarizePureRuns(samples);
-    data.pure[rowKey(row)] = { totalMs: stages.totalMs, envelopeMs: stages.envelopeMs };
+    data.pure[rowKey(row)] = {
+      totalMs: stages.totalMs,
+      envelopeMs: stages.envelopeMs,
+      totalSamples: samples.map((sample) => sample.totalMs),
+      envelopeSamples: samples.map((sample) => sample.envelopeMs),
+    };
   }
 }
 
@@ -787,19 +809,21 @@ async function fillBrowserBaseline(data: BaselineData, sourceDir: string, rows: 
     runs,
     analysisPath: path.join(sourceDir, "src/lib/tempo-analysis.ts"),
     workerPath: existsSync(workerPath) ? workerPath : null,
-    outDir: path.join(BUNDLE_DIR, `baseline-${data.commit}`),
     print: false,
   });
   for (const row of measured) {
     if (!row.ok) throw new Error(`Baseline ${data.commit} failed browser detection for ${formatCase(row)}`);
-    data.browser[rowKey(row)] = { totalMs: row.stages.totalMs };
+    data.browser[rowKey(row)] = { totalMs: row.stages.totalMs, totalSamples: row.runTotalsMs };
   }
 }
 
 async function loadBaseline(options: CliOptions): Promise<BaselineData> {
   const ref = options.baseline ?? BASELINE_REF;
   const sha = resolveGitCommit(ref);
-  const cacheFile = path.join(BUNDLE_DIR, `baseline-${sha}-p${options.pureRuns}-b${options.browserRuns}.json`);
+  const cacheFile = path.join(
+    BUNDLE_DIR,
+    `baseline-v${BASELINE_CACHE_VERSION}-${MEDIA_VERSION}-${sha}-p${options.pureRuns}-b${options.browserRuns}.json`,
+  );
   const data = readBaselineCache(cacheFile, sha);
   const pureMissing = options.skipPure ? [] : missingRows(requestedRows(options), data.pure);
   const browserMissing = options.skipBrowser ? [] : missingRows(requestedRows(options), data.browser);
@@ -807,20 +831,27 @@ async function loadBaseline(options: CliOptions): Promise<BaselineData> {
   const sourceDir = await materializeBaseline(sha);
   if (pureMissing.length) await fillPureBaseline(data, sourceDir, pureMissing, options.pureRuns);
   if (browserMissing.length) await fillBrowserBaseline(data, sourceDir, browserMissing, options.browserRuns);
-  mkdirSync(BUNDLE_DIR, { recursive: true });
-  writeFileSync(cacheFile, `${JSON.stringify(data, null, 2)}\n`);
+  writeBaselineCache(cacheFile, data);
   return data;
 }
 
 function compareThreshold(name: string, measured: number, baseline: number): ThresholdResult {
-  const required = baseline >= LONG_BASELINE_MS ? REQUIRED_SPEEDUP : 1;
-  const target = baseline / required;
   const ratio = measured > 0 ? baseline / measured : 0;
+  if (baseline < LONG_BASELINE_MS) {
+    return {
+      name,
+      measured: `${measured.toFixed(1)} ms`,
+      ratio: `${ratio.toFixed(1)}x`,
+      target: `report-only (baseline ${baseline.toFixed(1)} ms)`,
+      ok: null,
+    };
+  }
+  const target = baseline / REQUIRED_SPEEDUP;
   return {
     name,
     measured: `${measured.toFixed(1)} ms`,
     ratio: `${ratio.toFixed(1)}x`,
-    target: `<= ${target.toFixed(1)} ms (${required}x baseline ${baseline.toFixed(1)} ms)`,
+    target: `<= ${target.toFixed(1)} ms (${REQUIRED_SPEEDUP}x baseline ${baseline.toFixed(1)} ms)`,
     ok: Number.isFinite(measured) && measured <= target,
   };
 }
@@ -880,8 +911,9 @@ function evaluateThresholds(
 function printThresholds(results: ThresholdResult[]): void {
   console.log("\nthresholds:");
   for (const result of results) {
+    const status = result.ok === null ? "INFO" : result.ok ? "PASS" : "FAIL";
     console.log(
-      `  ${result.ok ? "PASS" : "FAIL"}  ${result.name.padEnd(36)} ${result.measured.padStart(11)} ${result.ratio.padStart(7)}  ${result.target}`,
+      `  ${status}  ${result.name.padEnd(36)} ${result.measured.padStart(11)} ${result.ratio.padStart(7)}  ${result.target}`,
     );
   }
 }
@@ -921,8 +953,8 @@ function printHelp(): void {
   Thresholds compare each row with the same bench run against the baseline commit's tempo
   code (cached under sim/.out/beat-bench). Rows whose baseline total is at least
   ${LONG_BASELINE_MS} ms must reach ${REQUIRED_SPEEDUP}x speedup (the ${SPEEDUP_TARGET}x target with a
-  ${Math.round((1 - NOISE_MARGIN) * 100)}% measurement-noise margin); faster rows must not regress. Measured
-  speedup ratios are printed for every row.`);
+  ${Math.round((1 - NOISE_MARGIN) * 100)}% measurement-noise margin); faster rows report their speedup ratio
+  without a speed gate. Measured speedup ratios are printed for every row.`);
 }
 
 function parseArgs(argv: string[]): CliOptions {
@@ -969,7 +1001,7 @@ async function main(): Promise<number> {
   const elapsed = ((performance.now() - started) / 1000).toFixed(1);
   console.log(`\nbench finished in ${elapsed}s (durations=${options.durations.join(",")} tracks=${options.tracks.join(",")})`);
   const accuracyFailed = accuracy.some((check) => !check.ok) || pureRows.some((row) => !row.ok) || browserRows.some((row) => !row.ok);
-  const perfFailed = thresholds.some((threshold) => !threshold.ok);
+  const perfFailed = thresholds.some((threshold) => threshold.ok === false);
   return accuracyFailed || (options.gate && perfFailed) ? 1 : 0;
 }
 

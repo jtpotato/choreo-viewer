@@ -34,17 +34,30 @@ export interface AccuracySpec {
   verify: (analysis: TempoAnalysis | null) => boolean;
 }
 
+function kickShape(sampleRate: number, index: number, random: () => number, clickSamples: number): number {
+  const x = index / sampleRate;
+  const envelope = Math.exp(-x * 28);
+  const body = Math.sin(2 * Math.PI * (55 + 90 * Math.exp(-x * 40)) * x);
+  const click = index < clickSamples ? (random() * 2 - 1) * 0.5 : 0;
+  return envelope * (body * 0.9 + click * 0.4);
+}
+
+export function kickTemplate(sampleRate: number): Float32Array {
+  const random = createRng(DEFAULT_SEED);
+  const length = Math.round(0.12 * sampleRate);
+  const clickSamples = Math.round(40 * (sampleRate / SR));
+  const template = new Float32Array(length);
+  for (let i = 0; i < length; i += 1) template[i] = 0.8 * kickShape(sampleRate, i, random, clickSamples);
+  return template;
+}
+
 export function addKick(buffer: Float32Array, time: number, amplitude: number, random: () => number): void {
   const start = Math.round(time * SR);
   const length = Math.round(0.12 * SR);
   for (let i = 0; i < length; i += 1) {
     const index = start + i;
     if (index < 0 || index >= buffer.length) continue;
-    const x = i / SR;
-    const envelope = Math.exp(-x * 28);
-    const body = Math.sin(2 * Math.PI * (55 + 90 * Math.exp(-x * 40)) * x);
-    const click = i < 40 ? (random() * 2 - 1) * 0.5 : 0;
-    buffer[index] = (buffer[index] ?? 0) + amplitude * envelope * (body * 0.9 + click * 0.4);
+    buffer[index] = (buffer[index] ?? 0) + amplitude * kickShape(SR, i, random, 40);
   }
 }
 
@@ -123,16 +136,30 @@ export function makeTrack(duration: number, fill: Fill, options: TrackOptions = 
   return buffer;
 }
 
+export function expectedBpms(track: TrackKind): number[] {
+  return track === "steady" ? [120] : [120, 140];
+}
+
+export function trackBeatTimes(duration: number, track: TrackKind): number[] {
+  const times: number[] = [];
+  if (track === "steady") {
+    for (let time = 0.25; time < duration; time += 0.5) times.push(time);
+    return times;
+  }
+  const mid = duration / 2;
+  for (let time = 0.25; time < mid; time += 0.5) times.push(time);
+  for (let time = mid; time < duration; time += 60 / 140) times.push(time);
+  return times;
+}
+
+export function expectedBeatCount(duration: number, track: TrackKind): number {
+  return trackBeatTimes(duration, track).length;
+}
+
 export function makePcm(duration: number, track: TrackKind): Float32Array {
   const buffer = new Float32Array(Math.round(duration * SR));
   const random = createRng(DEFAULT_SEED);
-  if (track === "steady") {
-    addKickRun(buffer, { start: 0.25, end: duration, bpm: 120 }, random);
-    return buffer;
-  }
-  const mid = duration / 2;
-  addKickRun(buffer, { start: 0.25, end: mid, bpm: 120 }, random);
-  addKickRun(buffer, { start: mid, end: duration, bpm: 140 }, random);
+  for (const time of trackBeatTimes(duration, track)) addKick(buffer, time, 0.8, random);
   return buffer;
 }
 
@@ -176,12 +203,6 @@ function maxPhaseError(beatTimes: number[], expectedBeats: number[]): number {
   return worst;
 }
 
-function steadyBeatGrid(duration: number, bpm: number, offset = 0.25): number[] {
-  const expected: number[] = [];
-  for (let time = offset; time < duration; time += 60 / bpm) expected.push(time);
-  return expected;
-}
-
 export function describeAnalysis(analysis: TempoAnalysis | null): string {
   if (!analysis) return "null";
   const segments = analysis.segments.map((segment) => `${segment.startTime.toFixed(2)}s@${segment.bpm}`).join(", ");
@@ -204,7 +225,7 @@ export const ACCURACY_SPECS: AccuracySpec[] = [
       && (analysis?.firstSignalAt ?? Infinity) > 0.17
       && (analysis?.firstSignalAt ?? Infinity) < 0.33
       && (analysis?.confidence ?? 0) > 0.5
-      && maxPhaseError(analysis?.beatTimes ?? [], steadyBeatGrid(60, 120)) < 0.05
+      && maxPhaseError(analysis?.beatTimes ?? [], trackBeatTimes(60, "steady")) < 0.05
       && lastBeatAfter(analysis, 59),
   },
   {
