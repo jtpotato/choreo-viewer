@@ -13,13 +13,6 @@ interface PanelFrame {
 
 const METRICS: Array<keyof PanelFrame> = ["beatHeight", "lyricsHeight", "lyricsTop"];
 
-/**
- * Bug replay (fixed in 862018d): collapsing or expanding Lyrics in the 1024x768 rail
- * jumped ~162px on the first frame because the flex-basis/shrink switch squeezed the
- * Tempo panel before the 240ms transition ran. Samples layout every requestAnimationFrame
- * and asserts both panels move monotonically toward the target with no opposite-direction
- * first-frame jump, then expand back to the original layout.
- */
 export default defineScenario({
   name: "replay-lyrics-toggle",
   tags: ["replay", "layout"],

@@ -30,13 +30,6 @@ interface LoopUi {
   sectionsSummary: string;
 }
 
-/**
- * Bug replay (fixed in 862018d): the collapsed Loop header summary was built from the
- * BARS stepper (e.g. "4 bars · A–B") instead of the active loop length, so a 1-bar loop
- * showed "1 bar" in the footer and "4 bars · A–B" in the header. Asserts the summary
- * matches the footer for a marked/saved/loaded 1-bar loop (including after reload) and
- * falls back to the stepper when no loop is active.
- */
 export default defineScenario({
   name: "replay-loop-summary",
   tags: ["replay", "loop"],

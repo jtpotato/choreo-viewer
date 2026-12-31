@@ -110,7 +110,7 @@ function addExportedClassMembers(nodes, declaration) {
 function collectPublicApiNodes(program) {
   const nodes = [];
   for (const statement of program.body) {
-    if (statement.type !== "ExportNamedDeclaration" && statement.type !== "ExportDefaultDeclaration") continue;
+    if (statement.type !== "ExportNamedDeclaration") continue;
     nodes.push(statement);
     const declaration = statement.declaration;
     if (!declaration) continue;

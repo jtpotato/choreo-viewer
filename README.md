@@ -35,7 +35,7 @@ Next.js's static export (`output: "export"`) writes the site to `out/`. The `bas
 
 Video files are read through the browser's file picker and played from a temporary object URL. There is no upload or server-side media processing. Practice settings are saved in `localStorage` under a key derived from the file's name, size, modification time, and SHA-256 digest of small samples from the beginning and end of the file. The full video is never read into memory for the fingerprint. The Songs menu stores file handles in IndexedDB on browsers that support persistent file access; it stores the song list, not video bytes. On iOS Safari, choose a listed video again after a page reload. Private browsing or cleared site data may remove saved settings and library entries.
 
-Tempo detection analyzes a silent copy of the selected video. Playback always uses the visible video's native audio and video stream. It estimates one tempo and phase, then stores the resulting beat and bar times with that video's local settings. If no pulse is found, enter the BPM manually. Pinch zoom is left to the browser's native page behavior.
+Tempo detection decodes the selected video's audio in the browser and analyzes an onset envelope into tempo segments (BPM changes over time) and a beat grid; playback always uses the visible video's native audio and video stream. Decoding demuxes MP4/AAC and uses WebCodecs workers when available, falls back to `OfflineAudioContext`, and otherwise analyzes the playing audio element live. The detected segments, beat times, and bar times are stored with that video's local settings. If no pulse is found, enter the BPM manually. Pinch zoom is left to the browser's native page behavior.
 
 ## Song identification and lyrics
 
