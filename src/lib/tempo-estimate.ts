@@ -52,6 +52,7 @@ export function createScratch(): TempoScratch {
     ac: new Float32Array(512),
     scores: new Float32Array(512),
     prefix: new Float64Array(0),
+    foldSums: new Float64Array(512),
     centered: new Float32Array(0),
   };
 }
@@ -199,15 +200,19 @@ function bestPhaseIndex(sums: Float64Array, steps: number, samples: number, star
   return bestPhase;
 }
 
-function bestPhaseForPeriod(
-  slice: SignalSlice,
-  periodFrames: number,
-  phaseStep: number,
-  needHalf: boolean,
-): CombStats {
+interface PhaseSearch {
+  slice: SignalSlice;
+  phaseStep: number;
+  scratch: TempoScratch;
+}
+
+function bestPhaseForPeriod(search: PhaseSearch, periodFrames: number, needHalf: boolean): CombStats {
+  const { slice, phaseStep, scratch } = search;
   const steps = Math.max(1, Math.ceil(periodFrames / phaseStep));
   const delta = periodFrames / steps;
-  const sums = new Float64Array(steps);
+  if (scratch.foldSums.length < steps) scratch.foldSums = new Float64Array(steps);
+  const sums = scratch.foldSums;
+  sums.fill(0, 0, steps);
   const { values, start, end } = slice;
   const last = end - 1;
   const firstIndex = Math.ceil(start / delta);
@@ -276,56 +281,48 @@ function meanOfRange(values: Float32Array, start: number, end: number): number {
   return end > start ? sum / (end - start) : 0;
 }
 
-function evaluatePeriodCandidate(
-  slice: SignalSlice,
-  period: number,
-  phaseStep: number,
-): TempoCandidate | null {
+function evaluatePeriodCandidate(search: PhaseSearch, period: number): TempoCandidate | null {
+  const { slice } = search;
   if (!(period > 0)) return null;
   const bpm = (slice.frameRate * 60) / period;
   if (bpm < MIN_BPM || bpm > MAX_BPM) return null;
-  const stats = bestPhaseForPeriod(slice, period, phaseStep, bpm * 2 <= MAX_BPM);
+  const stats = bestPhaseForPeriod(search, period, bpm * 2 <= MAX_BPM);
   if (stats.count < 2) return null;
   return { bpm, period, stats, score: tempoScore(stats, bpm) };
 }
 
-function evaluateBpmCandidate(slice: SignalSlice, bpm: number, phaseStep: number): TempoCandidate {
+function evaluateBpmCandidate(search: PhaseSearch, bpm: number): TempoCandidate {
+  const { slice } = search;
   const period = (slice.frameRate * 60) / bpm;
-  const stats = bestPhaseForPeriod(slice, period, phaseStep, false);
+  const stats = bestPhaseForPeriod(search, period, false);
   return { bpm, period, stats, score: stats.beatMean * alternationFactor(stats) };
 }
 
-function refineParabolicBpm(
-  slice: SignalSlice,
-  center: TempoCandidate,
-  step: number,
-  phaseStep: number,
-): number {
-  const left = evaluateBpmCandidate(slice, center.bpm - step, phaseStep).score;
-  const right = evaluateBpmCandidate(slice, center.bpm + step, phaseStep).score;
+function refineParabolicBpm(search: PhaseSearch, center: TempoCandidate, step: number): number {
+  const left = evaluateBpmCandidate(search, center.bpm - step).score;
+  const right = evaluateBpmCandidate(search, center.bpm + step).score;
   const denominator = left - 2 * center.score + right;
   if (denominator >= -1e-9) return center.bpm;
   return center.bpm + clamp((0.5 * (left - right)) / denominator, -1, 1) * step;
 }
 
 function* searchBpmGenerator(
-  slice: SignalSlice,
+  search: PhaseSearch,
   initialBpm: number,
   range: number,
-  phaseStep: number,
 ): Generator<void, TempoCandidate, void> {
   const step = range / 12;
-  let best = evaluateBpmCandidate(slice, initialBpm, phaseStep);
+  let best = evaluateBpmCandidate(search, initialBpm);
   yield;
   for (let index = -12; index <= 12; index += 1) {
     if (index === 0) continue;
     const bpm = initialBpm + index * step;
     if (bpm < MIN_BPM || bpm > MAX_BPM) continue;
-    const candidate = evaluateBpmCandidate(slice, bpm, phaseStep);
+    const candidate = evaluateBpmCandidate(search, bpm);
     if (candidate.score > best.score) best = candidate;
     yield;
   }
-  const refinedBpm = refineParabolicBpm(slice, best, step, phaseStep);
+  const refinedBpm = refineParabolicBpm(search, best, step);
   yield;
   return { ...best, bpm: refinedBpm };
 }
@@ -333,21 +330,24 @@ function* searchBpmGenerator(
 export function* refineBpmAndPhaseGenerator(
   slice: SignalSlice,
   initialBpm: number,
+  scratch = createScratch(),
 ): Generator<void, RefinedTempo, void> {
   const stage1Length = Math.min(slice.end - slice.start, Math.round(slice.frameRate * 60));
   const stage1Start = Math.max(slice.start, Math.round((slice.start + slice.end - stage1Length) / 2));
   const stage1End = Math.min(slice.end, stage1Start + stage1Length);
   const stage1Slice: SignalSlice = { ...slice, start: stage1Start, end: stage1End };
   const range1 = Math.max(0.6, initialBpm * 0.01);
-  const best1 = yield* searchBpmGenerator(stage1Slice, initialBpm, range1, 0.5);
+  const stage1Search: PhaseSearch = { slice: stage1Slice, phaseStep: 0.5, scratch };
+  const best1 = yield* searchBpmGenerator(stage1Search, initialBpm, range1);
   let refinedBpm = best1.bpm;
+  const search: PhaseSearch = { slice, phaseStep: 1, scratch };
   if (slice.end - slice.start > stage1Length * 1.2) {
     const range2 = Math.max(0.15, refinedBpm * 0.0015);
-    const best2 = yield* searchBpmGenerator(slice, refinedBpm, range2, 1);
+    const best2 = yield* searchBpmGenerator(search, refinedBpm, range2);
     refinedBpm = best2.bpm;
   }
   const period = (slice.frameRate * 60) / refinedBpm;
-  const stats = bestPhaseForPeriod(slice, period, 1, false);
+  const stats = bestPhaseForPeriod(search, period, false);
   yield;
   const refined = refinePhase(slice, period, stats.phaseFrames, 0.5);
   return { bpm: refinedBpm, periodFrames: period, phaseFrames: refined.phaseFrames, stats: refined.stats };
@@ -557,8 +557,7 @@ function selectionWindow(start: number, end: number, frameRate: number): Selecti
 function refinePeriodCandidate(
   evaluated: Array<TempoCandidate | null>,
   bestIndex: number,
-  slice: SignalSlice,
-  phaseStep: number,
+  search: PhaseSearch,
 ): TempoCandidate | null {
   if (bestIndex <= 0 || bestIndex >= evaluated.length - 1) return null;
   const left = evaluated[bestIndex - 1];
@@ -568,7 +567,7 @@ function refinePeriodCandidate(
   const denominator = left.score - 2 * center.score + right.score;
   if (denominator >= -1e-9) return null;
   const delta = clamp((0.5 * (left.score - right.score)) / denominator, -1, 1) * COARSE_PERIOD_STEP;
-  return evaluatePeriodCandidate(slice, center.period + delta, phaseStep);
+  return evaluatePeriodCandidate(search, center.period + delta);
 }
 
 function evaluateTempoCandidate(
@@ -587,9 +586,10 @@ function evaluateTempoCandidate(
   };
   const coarse = phaseStep >= 1;
   const offsets = coarse ? COARSE_PERIOD_OFFSETS : FINE_PERIOD_OFFSETS;
+  const search: PhaseSearch = { slice: selectionSlice, phaseStep, scratch: context.scratch };
   const evaluated: Array<TempoCandidate | null> = [];
   for (let index = 0; index < offsets.length; index += 1) {
-    evaluated.push(evaluatePeriodCandidate(selectionSlice, period + (offsets[index] ?? 0), phaseStep));
+    evaluated.push(evaluatePeriodCandidate(search, period + (offsets[index] ?? 0)));
   }
   let bestIndex = -1;
   let bestScore = -Infinity;
@@ -603,7 +603,7 @@ function evaluateTempoCandidate(
   if (bestIndex < 0) return null;
   let best = evaluated[bestIndex]!;
   if (coarse) {
-    const refined = refinePeriodCandidate(evaluated, bestIndex, selectionSlice, phaseStep);
+    const refined = refinePeriodCandidate(evaluated, bestIndex, search);
     if (refined) best = refined;
   }
   return {
@@ -683,7 +683,7 @@ export function* estimateRangeGenerator(
   if (!passesTempoThresholds(best.autocorrPeak, best.stats.prominence, context.acN)) return null;
   let estimate = toTempoEstimate(best, context.frameRate);
   if (context.options.refineBpm) {
-    const refined = yield* refineBpmAndPhaseGenerator(sliceFromContext(context), best.bpm);
+    const refined = yield* refineBpmAndPhaseGenerator(sliceFromContext(context), best.bpm, context.scratch);
     estimate = applyRefinement(estimate, refined, context.frameRate);
     if (!passesTempoThresholds(estimate.autocorrPeak, estimate.prominence, context.acN)) return null;
   }
@@ -732,9 +732,10 @@ export function probeTempoRange(input: ProbeRangeInput): TempoProbe | null {
   const period = (input.frameRate * 60) / input.bpm;
   const slice: SignalSlice = { values: input.values, frameRate: input.frameRate, start, end, meanEnv };
   const needHalf = input.bpm * 2 <= MAX_BPM;
-  const stats = bestPhaseForPeriod(slice, period, PROBE_PHASE_STEP, needHalf);
-  if (stats.count < 2) return null;
   const scratch = input.scratch ?? createScratch();
+  const search: PhaseSearch = { slice, phaseStep: PROBE_PHASE_STEP, scratch };
+  const stats = bestPhaseForPeriod(search, period, needHalf);
+  if (stats.count < 2) return null;
   const autocorrPeak = localAutocorrelationPeak(slice, period, scratch);
   return {
     bpm: input.bpm,

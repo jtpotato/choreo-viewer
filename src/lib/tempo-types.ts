@@ -46,11 +46,6 @@ export interface AnalyzeOptions {
   onProgress?: (fraction: number) => void;
 }
 
-export interface Fft {
-  size: number;
-  transform: (re: Float32Array, im: Float32Array) => void;
-}
-
 export interface SignalSlice {
   values: Float32Array;
   frameRate: number;
@@ -63,6 +58,7 @@ export interface TempoScratch {
   ac: Float32Array;
   scores: Float32Array;
   prefix: Float64Array;
+  foldSums: Float64Array;
   centered: Float32Array;
 }
 
