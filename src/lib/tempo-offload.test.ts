@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  analyzeEnvelopeOffloaded,
   buildEnvelopePlan,
+  computeOnsetEnvelopeOffloaded,
   envelopeGeometry,
   stitchEnvelope,
   type EnvelopePlan,
@@ -11,6 +13,7 @@ import { onsetEnvelopeGenerator } from "./tempo-envelope";
 import { driveSync } from "./tempo-scheduler";
 import type { OnsetEnvelope, TempoAnalysis } from "./tempo-types";
 import type { WorkerOutcome } from "./tempo-worker-client";
+import type { WorkerReply, WorkerRequest } from "./tempo-worker-protocol";
 
 function clickTrack(sampleRate: number, duration: number, seed: number): Float32Array {
   const rng = createRng(seed);
@@ -43,6 +46,25 @@ function runChunksInProcess(
     const result = driveSync(onsetEnvelopeGenerator(slice, sampleRate, chunk.sliceDuration));
     return { status: "ok", result };
   });
+}
+
+interface ChunkedCase {
+  samples: Float32Array;
+  sampleRate: number;
+  duration: number | undefined;
+  reference: OnsetEnvelope;
+  workerCount: number;
+}
+
+function expectChunkedMatches(input: ChunkedCase): void {
+  const { samples, sampleRate, duration, reference, workerCount } = input;
+  const plan = buildEnvelopePlan(samples, sampleRate, duration, workerCount);
+  expectPlanPartition(plan, samples, sampleRate);
+  const stitched = stitchEnvelope(plan, runChunksInProcess(samples, sampleRate, plan));
+  expect(stitched).not.toBeNull();
+  if (!stitched) return;
+  expect(maxAbsDiff(stitched.values, reference.values)).toBeLessThanOrEqual(1e-5);
+  expect(maxAbsDiff(stitched.level, reference.level)).toBeLessThanOrEqual(1e-5);
 }
 
 function maxAbsDiff(left: Float32Array, right: Float32Array): number {
@@ -108,7 +130,7 @@ function verifyWorkerCount(input: {
 
 describe("offloaded envelope equivalence", () => {
   test("parallel chunks stitch to the main-thread envelope across rates, durations and worker counts", () => {
-    const rates = [8000, 11025, 22050, 44100];
+    const rates = [8000, 11025, 16000, 22050, 32000, 44100, 48000];
     const durations = [1.5, 4, 7.5];
     const workerCounts = [1, 2, 3, 6];
     for (let rateIndex = 0; rateIndex < rates.length; rateIndex += 1) {
@@ -121,6 +143,18 @@ describe("offloaded envelope equivalence", () => {
         if (duration >= 4) expect(referenceAnalysis).not.toBeNull();
         for (const workerCount of workerCounts) {
           verifyWorkerCount({ samples, sampleRate, duration, reference, referenceAnalysis, workerCount });
+        }
+      }
+    }
+  });
+
+  test("durations longer than the decoded samples match the main-thread zero padding", () => {
+    for (const sampleRate of [11025, 44100]) {
+      const samples = clickTrack(sampleRate, 3, 0xdead);
+      for (const duration of [4.5, undefined]) {
+        const reference = driveSync(onsetEnvelopeGenerator(samples, sampleRate, duration));
+        for (const workerCount of [2, 4]) {
+          expectChunkedMatches({ samples, sampleRate, duration, reference, workerCount });
         }
       }
     }
@@ -167,5 +201,151 @@ describe("offloaded envelope equivalence", () => {
       expect(chunk.localTotalFrames).toBeGreaterThan(0);
     }
     expect(covered).toBe(plan.totalFrames);
+  });
+});
+
+interface StubOptions {
+  failEnvelope: boolean;
+  failAnalyze: boolean;
+  progressBeforeFail: number;
+}
+
+class StubWorker {
+  static instances: StubWorker[] = [];
+  static options: StubOptions = { failEnvelope: false, failAnalyze: false, progressBeforeFail: 0 };
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  terminated = false;
+
+  constructor() {
+    StubWorker.instances.push(this);
+  }
+
+  postMessage(request: WorkerRequest): void {
+    queueMicrotask(() => this.handle(request));
+  }
+
+  terminate(): void {
+    this.terminated = true;
+  }
+
+  private reply(reply: WorkerReply<unknown>): void {
+    this.onmessage?.({ data: reply });
+  }
+
+  private fail(id: number): void {
+    const fraction = StubWorker.options.progressBeforeFail;
+    if (fraction > 0) this.reply({ type: "progress", id, fraction });
+    this.onerror?.();
+  }
+
+  private handle(request: WorkerRequest): void {
+    if (request.type === "envelope" && !StubWorker.options.failEnvelope) {
+      const result = driveSync(onsetEnvelopeGenerator(request.samples, request.sampleRate, request.duration));
+      this.reply({ type: "progress", id: request.id, fraction: 0.5 });
+      this.reply({ type: "done", id: request.id, result });
+      return;
+    }
+    if (request.type === "analyze" && !StubWorker.options.failAnalyze) {
+      const result = driveSync(analyzeEnvelopeGenerator(request.envelope, request.duration));
+      this.reply({ type: "progress", id: request.id, fraction: 0.5 });
+      this.reply({ type: "done", id: request.id, result });
+      return;
+    }
+    this.fail(request.id);
+  }
+}
+
+const originalWorker = globalThis.Worker;
+
+function installStubWorker(options: Partial<StubOptions> = {}): void {
+  StubWorker.instances = [];
+  StubWorker.options = { failEnvelope: false, failAnalyze: false, progressBeforeFail: 0, ...options };
+  (globalThis as unknown as { Worker: unknown }).Worker = StubWorker;
+}
+
+function restoreStubWorker(): void {
+  if (originalWorker === undefined) delete (globalThis as unknown as { Worker?: unknown }).Worker;
+  else (globalThis as unknown as { Worker: unknown }).Worker = originalWorker;
+}
+
+function isNonDecreasing(values: number[]): boolean {
+  return values.every((value, index) => index === 0 || value >= (values[index - 1] ?? 0) - 1e-12);
+}
+
+describe("offload worker pipeline", () => {
+  test("offloaded entry points match the main-thread path through the worker pool", async () => {
+    installStubWorker();
+    try {
+      for (const sampleRate of [11025, 44100]) {
+        const duration = 8;
+        const samples = clickTrack(sampleRate, duration, 0x0ff10ad);
+        const reference = mainEnvelope(samples, sampleRate, duration);
+        const referenceAnalysis = analyze(reference, duration);
+        const envelopeProgress: number[] = [];
+        const envelope = await computeOnsetEnvelopeOffloaded(samples, sampleRate, duration, {
+          onProgress: (fraction) => envelopeProgress.push(fraction),
+        });
+        expect(envelope).not.toBeNull();
+        expect(StubWorker.instances.length).toBeGreaterThanOrEqual(2);
+        if (!envelope) continue;
+        expect(maxAbsDiff(envelope.values, reference.values)).toBeLessThanOrEqual(1e-5);
+        expect(maxAbsDiff(envelope.level, reference.level)).toBeLessThanOrEqual(1e-5);
+        expect(isNonDecreasing(envelopeProgress)).toBe(true);
+        expect(envelopeProgress[envelopeProgress.length - 1]).toBe(1);
+        const analysisProgress: number[] = [];
+        const analysis = await analyzeEnvelopeOffloaded(envelope, duration, {
+          onProgress: (fraction) => analysisProgress.push(fraction),
+        });
+        expectSameAnalysis(analysis, referenceAnalysis);
+        expect(isNonDecreasing(analysisProgress)).toBe(true);
+        expect(analysisProgress[analysisProgress.length - 1]).toBe(1);
+      }
+    } finally {
+      restoreStubWorker();
+    }
+  });
+
+  test("short clips stay on the main thread when too few frames exist to split", async () => {
+    installStubWorker();
+    try {
+      const samples = clickTrack(11025, 2, 0x5);
+      const reference = mainEnvelope(samples, 11025, 2);
+      const envelope = await computeOnsetEnvelopeOffloaded(samples, 11025, 2);
+      expect(envelope).not.toBeNull();
+      expect(StubWorker.instances.length).toBe(0);
+      if (envelope) expect(maxAbsDiff(envelope.values, reference.values)).toBe(0);
+    } finally {
+      restoreStubWorker();
+    }
+  });
+
+  test("worker failure falls back to the main thread with monotonic progress", async () => {
+    installStubWorker({ failEnvelope: true, progressBeforeFail: 0.6 });
+    try {
+      const samples = clickTrack(11025, 8, 0xfa11);
+      const reference = mainEnvelope(samples, 11025, 8);
+      const progress: number[] = [];
+      const envelope = await computeOnsetEnvelopeOffloaded(samples, 11025, 8, {
+        onProgress: (fraction) => progress.push(fraction),
+      });
+      expect(envelope).not.toBeNull();
+      if (!envelope) return;
+      expect(maxAbsDiff(envelope.values, reference.values)).toBeLessThanOrEqual(1e-5);
+      expect(progress.length).toBeGreaterThan(0);
+      expect(isNonDecreasing(progress)).toBe(true);
+      expect(progress[progress.length - 1]).toBe(1);
+      StubWorker.options = { failEnvelope: false, failAnalyze: true, progressBeforeFail: 0.5 };
+      const analysisProgress: number[] = [];
+      const analysis = await analyzeEnvelopeOffloaded(reference, 8, {
+        onProgress: (fraction) => analysisProgress.push(fraction),
+      });
+      expectSameAnalysis(analysis, analyze(reference, 8));
+      expect(analysisProgress.length).toBeGreaterThan(0);
+      expect(isNonDecreasing(analysisProgress)).toBe(true);
+      expect(analysisProgress[analysisProgress.length - 1]).toBe(1);
+    } finally {
+      restoreStubWorker();
+    }
   });
 });

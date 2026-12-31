@@ -39,11 +39,28 @@ export interface EnvelopePlan {
   chunks: EnvelopePlanChunk[];
 }
 
+interface ProgressState {
+  last: number;
+  onProgress: ((fraction: number) => void) | undefined;
+}
+
 interface EnvelopeProgress {
   fractions: number[];
   weights: number[];
   totalWeight: number;
-  onProgress: ((fraction: number) => void) | undefined;
+  state: ProgressState;
+}
+
+function emitProgress(state: ProgressState, fraction: number): void {
+  if (fraction <= state.last) return;
+  state.last = fraction;
+  state.onProgress?.(fraction);
+}
+
+function remapProgress(state: ProgressState): ((fraction: number) => void) | undefined {
+  if (!state.onProgress) return undefined;
+  const base = state.last;
+  return (fraction) => emitProgress(state, base + (1 - base) * fraction);
 }
 
 function frameSizeForRate(sampleRate: number): number {
@@ -80,7 +97,7 @@ function buildEnvelopeChunk(input: EnvelopeChunkInput): EnvelopePlanChunk {
   const coreLen = f1 - f0;
   const last = index === workerCount - 1;
   const localTotalFrames = last ? totalFrames - offset : localCoreStart + coreLen + geometry.halfWindow + 1;
-  const sampleStart = offset * geometry.hop;
+  const sampleStart = Math.min(offset * geometry.hop, sampleLength);
   const neededEnd = sampleStart + (localTotalFrames - 1) * geometry.hop + geometry.halfSize;
   const sampleEnd = Math.min(sampleLength, neededEnd);
   const sliceDuration = localTotalFrames <= 1 ? 0.001 : (localTotalFrames - 1.25) / geometry.frameRate;
@@ -120,7 +137,7 @@ function reportEnvelopeProgress(progress: EnvelopeProgress, index: number, fract
   for (let position = 0; position < progress.fractions.length; position += 1) {
     weighted += (progress.fractions[position] ?? 0) * (progress.weights[position] ?? 0);
   }
-  progress.onProgress?.(progress.totalWeight > 0 ? weighted / progress.totalWeight : 0);
+  emitProgress(progress.state, progress.totalWeight > 0 ? weighted / progress.totalWeight : 0);
 }
 
 interface EnvelopeChunkRun {
@@ -161,15 +178,18 @@ export function stitchEnvelope(plan: EnvelopePlan, outcomes: WorkerOutcome<Onset
   return { values, level, frameRate: plan.frameRate, duration: plan.totalDuration };
 }
 
-function runMainThreadEnvelope(
-  samples: Float32Array,
-  sampleRate: number,
-  duration: number | undefined,
-  options: OffloadOptions,
-): Promise<OnsetEnvelope | null> {
+interface MainEnvelopeInput {
+  samples: Float32Array;
+  sampleRate: number;
+  duration: number | undefined;
+  state: ProgressState;
+  signal: AbortSignal | undefined;
+}
+
+function runMainThreadEnvelope(input: MainEnvelopeInput): Promise<OnsetEnvelope | null> {
   return driveAsync(
-    onsetEnvelopeGenerator(samples, sampleRate, duration, { onProgress: options.onProgress }),
-    options.signal,
+    onsetEnvelopeGenerator(input.samples, input.sampleRate, input.duration, { onProgress: remapProgress(input.state) }),
+    input.signal,
   );
 }
 
@@ -184,11 +204,12 @@ interface ParallelEnvelopeInput {
 async function runParallelEnvelope(input: ParallelEnvelopeInput): Promise<OnsetEnvelope | null> {
   const { samples, sampleRate, duration, workerCount, options } = input;
   const plan = buildEnvelopePlan(samples, sampleRate, duration, workerCount);
+  const state: ProgressState = { last: 0, onProgress: options.onProgress };
   const progress: EnvelopeProgress = {
     fractions: plan.chunks.map(() => 0),
     weights: plan.chunks.map((chunk) => chunk.coreLen),
     totalWeight: plan.totalFrames,
-    onProgress: options.onProgress,
+    state,
   };
   const outcomes = await Promise.all(
     plan.chunks.map((chunk, index) =>
@@ -197,8 +218,11 @@ async function runParallelEnvelope(input: ParallelEnvelopeInput): Promise<OnsetE
   );
   if (isAborted(options.signal)) return null;
   const stitched = stitchEnvelope(plan, outcomes);
-  if (stitched) return stitched;
-  return runMainThreadEnvelope(samples, sampleRate, duration, options);
+  if (stitched) {
+    emitProgress(state, 1);
+    return stitched;
+  }
+  return runMainThreadEnvelope({ samples, sampleRate, duration, state, signal: options.signal });
 }
 
 export async function analyzeTempoOffloaded(
@@ -250,7 +274,10 @@ export async function computeOnsetEnvelopeOffloaded(
   const geometry = envelopeGeometry(sampleRate);
   const totalFrames = Math.max(1, Math.ceil(totalDuration * geometry.frameRate) + 1);
   const workerCount = workersSupported() ? chooseEnvelopeWorkers(totalFrames, sampleRate) : 0;
-  if (workerCount < 2) return runMainThreadEnvelope(samples, sampleRate, duration, options);
+  if (workerCount < 2) {
+    const state: ProgressState = { last: 0, onProgress: options.onProgress };
+    return runMainThreadEnvelope({ samples, sampleRate, duration, state, signal: options.signal });
+  }
   return runParallelEnvelope({ samples, sampleRate, duration, workerCount, options });
 }
 
@@ -260,6 +287,7 @@ export async function analyzeEnvelopeOffloaded(
   options: OffloadOptions = {},
 ): Promise<TempoAnalysis | null> {
   if (isAborted(options.signal)) return null;
+  const state: ProgressState = { last: 0, onProgress: options.onProgress };
   if (workersSupported()) {
     const values = envelope.values.slice();
     const level = envelope.level.slice();
@@ -271,15 +299,18 @@ export async function analyzeEnvelopeOffloaded(
       },
       {
         transfer: [values.buffer as ArrayBuffer, level.buffer as ArrayBuffer],
-        onProgress: options.onProgress,
+        onProgress: (fraction) => emitProgress(state, fraction),
         signal: options.signal,
       },
     );
-    if (outcome.status === "ok") return outcome.result;
+    if (outcome.status === "ok") {
+      emitProgress(state, 1);
+      return outcome.result;
+    }
     if (outcome.status === "aborted" || isAborted(options.signal)) return null;
   }
   return driveAsync(
-    analyzeEnvelopeGenerator(envelope, duration, { onProgress: options.onProgress }),
+    analyzeEnvelopeGenerator(envelope, duration, { onProgress: remapProgress(state) }),
     options.signal,
   );
 }
