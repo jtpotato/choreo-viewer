@@ -213,18 +213,43 @@ describe("offloaded envelope equivalence", () => {
     }
   });
 
-  test("empty or single-frame chunks are skipped while the partition stays complete", () => {
+  test("workers beyond totalFrames skip empty chunks while coverage stays contiguous", () => {
+    const workerCount = 200;
     const samples = clickTrack(11025, 1, 0x5);
-    const plan = buildEnvelopePlan(samples, 11025, 1, 64);
-    let covered = 0;
-    for (const chunk of plan.chunks) {
-      expect(chunk.coreLen).toBeGreaterThan(0);
-      covered += chunk.coreLen;
-      expect(chunk.localTotalFrames).toBeGreaterThan(0);
-    }
-    expect(covered).toBe(plan.totalFrames);
+    const plan = buildEnvelopePlan(samples, 11025, 1, workerCount);
+    expect(plan.totalFrames).toBeGreaterThan(0);
+    expect(plan.totalFrames).toBeLessThan(workerCount);
+    expect(plan.chunks.length).toBeLessThan(workerCount);
+    const skipped = validatePlanPartition(plan, workerCount);
+    expect(skipped).toBeGreaterThan(0);
+    const firstChunk = plan.chunks[0]!;
+    const zeroChunk = { ...firstChunk, coreLen: 0 };
+    expect(() =>
+      validatePlanPartition({ ...plan, chunks: [...plan.chunks, zeroChunk] }, workerCount),
+    ).toThrow();
+    expect(() =>
+      validatePlanPartition({ ...plan, chunks: plan.chunks.slice(0, -1) }, workerCount),
+    ).toThrow();
   });
 });
+
+function validatePlanPartition(plan: EnvelopePlan, workerCount: number): number {
+  let covered = 0;
+  let skipped = 0;
+  for (let index = 0; index < workerCount; index += 1) {
+    const f0 = Math.floor((plan.totalFrames * index) / workerCount);
+    const f1 = Math.floor((plan.totalFrames * (index + 1)) / workerCount);
+    if (f1 <= f0) skipped += 1;
+  }
+  for (const chunk of plan.chunks) {
+    expect(chunk.coreLen).toBeGreaterThan(0);
+    expect(chunk.f0).toBe(covered);
+    covered += chunk.coreLen;
+    expect(chunk.localTotalFrames).toBeGreaterThan(0);
+  }
+  expect(covered).toBe(plan.totalFrames);
+  return skipped;
+}
 
 interface StubOptions {
   failEnvelope: boolean;
