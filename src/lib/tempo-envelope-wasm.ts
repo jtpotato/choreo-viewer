@@ -1,6 +1,8 @@
 import { LOG_GAMMA } from "./tempo-constants";
 import { ENVELOPE_KERNEL_BASE64 } from "./tempo-envelope-wasm-binary";
 
+const SLOT_COUNT = 4;
+const MIN_FRAME_SIZE = 32;
 const MAX_FRAME_SIZE = 1024;
 const CHUNK_FRAME_CAP = 1020;
 
@@ -21,7 +23,7 @@ export interface EnvelopeKernelSlot {
   inputView: Float32Array;
   fluxView: Float32Array;
   levelView: Float32Array;
-  process: (count: number) => void;
+  process: () => void;
   release: () => void;
 }
 
@@ -29,10 +31,10 @@ export interface EnvelopeKernel {
   acquire: (sampleRate: number, frameSize: number, hop: number) => EnvelopeKernelSlot | null;
 }
 
-interface KernelExports {
+export interface EnvelopeKernelExports {
   memory: WebAssembly.Memory;
   alloc_slot: () => number;
-  release_slot: (slot: number) => void;
+  release_slot: (slot: number) => number;
   input_ptr: (slot: number) => number;
   flux_ptr: (slot: number) => number;
   level_ptr: (slot: number) => number;
@@ -42,8 +44,8 @@ interface KernelExports {
   weights_ptr: (slot: number) => number;
   scale_ptr: (slot: number) => number;
   input_capacity: () => number;
-  init_slot: (slot: number, frameSize: number, hop: number, maxBin: number) => void;
-  process_chunk: (slot: number, frameCount: number) => void;
+  init_slot: (slot: number, frameSize: number, hop: number, maxBin: number) => number;
+  process_chunk: (slot: number) => number;
 }
 
 interface SlotViews {
@@ -55,6 +57,12 @@ interface SlotViews {
   sin: Float32Array;
   weights: Float32Array;
   scale: Float32Array;
+}
+
+interface PreparedSlot {
+  slot: number;
+  chunkFrames: number;
+  views: SlotViews;
 }
 
 const tableCache = new Map<string, EnvelopeTables>();
@@ -103,13 +111,13 @@ function decodeBase64(text: string): Uint8Array<ArrayBuffer> | null {
   }
 }
 
-function loadExports(): KernelExports | null {
+export function loadEnvelopeKernelExports(): EnvelopeKernelExports | null {
   const bytes = decodeBase64(ENVELOPE_KERNEL_BASE64);
   if (!bytes) return null;
   try {
     const module = new WebAssembly.Module(bytes);
     const instance = new WebAssembly.Instance(module, {});
-    const exports = instance.exports as unknown as KernelExports;
+    const exports = instance.exports as unknown as EnvelopeKernelExports;
     if (typeof exports.alloc_slot !== "function" || !(exports.memory instanceof WebAssembly.Memory)) return null;
     return exports;
   } catch {
@@ -117,67 +125,117 @@ function loadExports(): KernelExports | null {
   }
 }
 
-function createSlotViews(exports: KernelExports, slot: number): SlotViews {
+function floatView(buffer: ArrayBuffer, pointer: number, length: number): Float32Array | null {
+  if (!Number.isInteger(pointer) || pointer <= 0 || pointer % 4 !== 0) return null;
+  if (pointer + length * 4 > buffer.byteLength) return null;
+  return new Float32Array(buffer, pointer, length);
+}
+
+function createSlotViews(exports: EnvelopeKernelExports, slot: number): SlotViews | null {
   const buffer = exports.memory.buffer;
+  const input = floatView(buffer, exports.input_ptr(slot), exports.input_capacity());
+  const flux = floatView(buffer, exports.flux_ptr(slot), CHUNK_FRAME_CAP);
+  const level = floatView(buffer, exports.level_ptr(slot), CHUNK_FRAME_CAP);
+  const window = floatView(buffer, exports.window_ptr(slot), MAX_FRAME_SIZE);
+  const cos = floatView(buffer, exports.cos_ptr(slot), MAX_FRAME_SIZE / 2 + 1);
+  const sin = floatView(buffer, exports.sin_ptr(slot), MAX_FRAME_SIZE / 2 + 1);
+  const weights = floatView(buffer, exports.weights_ptr(slot), MAX_FRAME_SIZE / 2 + 1);
+  const scale = floatView(buffer, exports.scale_ptr(slot), 1);
+  if (!input || !flux || !level || !window || !cos || !sin || !weights || !scale) return null;
+  return { input, flux, level, window, cos, sin, weights, scale };
+}
+
+function isValidFrameSize(frameSize: number): boolean {
+  return (
+    Number.isInteger(frameSize) &&
+    frameSize >= MIN_FRAME_SIZE &&
+    frameSize <= MAX_FRAME_SIZE &&
+    (frameSize & (frameSize - 1)) === 0
+  );
+}
+
+function validRateAndHop(sampleRate: number, hop: number): boolean {
+  return Number.isFinite(sampleRate) && sampleRate > 0 && Number.isInteger(hop) && hop > 0;
+}
+
+function validTables(tables: EnvelopeTables, frameSize: number): boolean {
+  return Number.isInteger(tables.maxBin) && tables.maxBin >= 1 && tables.maxBin < frameSize >> 1;
+}
+
+function validScale(scale: number): boolean {
+  return Number.isFinite(scale) && scale > 0;
+}
+
+function validChunkFrames(chunkFrames: number): boolean {
+  return Number.isInteger(chunkFrames) && chunkFrames >= 4 && chunkFrames % 4 === 0 && chunkFrames <= CHUNK_FRAME_CAP;
+}
+
+function writeTables(views: SlotViews, tables: EnvelopeTables, scale: number): void {
+  views.window.set(tables.window);
+  views.cos.set(tables.cos);
+  views.sin.set(tables.sin);
+  views.weights.set(tables.weights);
+  views.scale[0] = scale;
+}
+
+function prepareSlot(
+  exports: EnvelopeKernelExports,
+  sampleRate: number,
+  frameSize: number,
+  hop: number,
+): PreparedSlot | null {
+  if (!validRateAndHop(sampleRate, hop) || !isValidFrameSize(frameSize)) return null;
+  const tables = envelopeTablesFor(sampleRate, frameSize);
+  if (!validTables(tables, frameSize)) return null;
+  const scale = envelopeScale(frameSize);
+  if (!validScale(scale)) return null;
+  const slot = exports.alloc_slot();
+  if (!Number.isInteger(slot) || slot < 0 || slot >= SLOT_COUNT) return null;
+  const views = createSlotViews(exports, slot);
+  if (!views) {
+    exports.release_slot(slot);
+    return null;
+  }
+  writeTables(views, tables, scale);
+  const chunkFrames = exports.init_slot(slot, frameSize, hop, tables.maxBin);
+  if (!validChunkFrames(chunkFrames)) {
+    exports.release_slot(slot);
+    return null;
+  }
+  return { slot, chunkFrames, views };
+}
+
+export function createEnvelopeKernel(exports: EnvelopeKernelExports): EnvelopeKernel {
   return {
-    input: new Float32Array(buffer, exports.input_ptr(slot), exports.input_capacity()),
-    flux: new Float32Array(buffer, exports.flux_ptr(slot), CHUNK_FRAME_CAP),
-    level: new Float32Array(buffer, exports.level_ptr(slot), CHUNK_FRAME_CAP),
-    window: new Float32Array(buffer, exports.window_ptr(slot), MAX_FRAME_SIZE),
-    cos: new Float32Array(buffer, exports.cos_ptr(slot), MAX_FRAME_SIZE / 2 + 1),
-    sin: new Float32Array(buffer, exports.sin_ptr(slot), MAX_FRAME_SIZE / 2 + 1),
-    weights: new Float32Array(buffer, exports.weights_ptr(slot), MAX_FRAME_SIZE / 2 + 1),
-    scale: new Float32Array(buffer, exports.scale_ptr(slot), 1),
+    acquire: (sampleRate, frameSize, hop) => {
+      const prepared = prepareSlot(exports, sampleRate, frameSize, hop);
+      if (!prepared) return null;
+      let released = false;
+      return {
+        chunkFrames: prepared.chunkFrames,
+        inputView: prepared.views.input,
+        fluxView: prepared.views.flux,
+        levelView: prepared.views.level,
+        process: () => {
+          const status = exports.process_chunk(prepared.slot);
+          if (status !== 0) throw new Error(`envelope kernel rejected chunk (${status})`);
+        },
+        release: () => {
+          if (released) return;
+          released = true;
+          exports.release_slot(prepared.slot);
+        },
+      };
+    },
   };
-}
-
-function chunkFramesFor(capacity: number, frameSize: number, hop: number): number {
-  const raw = Math.min(CHUNK_FRAME_CAP, Math.floor((capacity - frameSize) / hop) + 1);
-  return raw - (raw % 4);
-}
-
-function createKernel(exports: KernelExports): EnvelopeKernel {
-  const capacity = exports.input_capacity();
-  const slotViews = new Map<number, SlotViews>();
-  const viewsFor = (slot: number): SlotViews => {
-    const cached = slotViews.get(slot);
-    if (cached) return cached;
-    const views = createSlotViews(exports, slot);
-    slotViews.set(slot, views);
-    return views;
-  };
-  const acquire = (sampleRate: number, frameSize: number, hop: number): EnvelopeKernelSlot | null => {
-    if (frameSize > MAX_FRAME_SIZE || frameSize < 32) return null;
-    const chunkFrames = chunkFramesFor(capacity, frameSize, hop);
-    if (chunkFrames < 4) return null;
-    const slot = exports.alloc_slot();
-    if (slot < 0) return null;
-    const tables = envelopeTablesFor(sampleRate, frameSize);
-    const views = viewsFor(slot);
-    views.window.set(tables.window);
-    views.cos.set(tables.cos);
-    views.sin.set(tables.sin);
-    views.weights.set(tables.weights);
-    views.scale[0] = envelopeScale(frameSize);
-    exports.init_slot(slot, frameSize, hop, tables.maxBin);
-    return {
-      chunkFrames,
-      inputView: views.input,
-      fluxView: views.flux,
-      levelView: views.level,
-      process: (count) => exports.process_chunk(slot, count),
-      release: () => exports.release_slot(slot),
-    };
-  };
-  return { acquire };
 }
 
 let cachedKernel: EnvelopeKernel | null | undefined;
 
 export function getEnvelopeKernel(): EnvelopeKernel | null {
   if (cachedKernel === undefined) {
-    const exports = loadExports();
-    cachedKernel = exports ? createKernel(exports) : null;
+    const exports = loadEnvelopeKernelExports();
+    cachedKernel = exports ? createEnvelopeKernel(exports) : null;
   }
   return cachedKernel;
 }

@@ -170,7 +170,7 @@ function runKernelFrames(input: Float32Array, config: KernelFrameConfig): { flux
   try {
     slot!.inputView.fill(0);
     slot!.inputView.set(input);
-    slot!.process(config.frames);
+    slot!.process();
     return {
       flux: Float32Array.from(slot!.fluxView.subarray(0, config.frames)),
       level: Float32Array.from(slot!.levelView.subarray(0, config.frames)),

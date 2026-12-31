@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { buildEnvelopeKernelWasm, renderEnvelopeKernelBinary } from "../../scripts/build-envelope-wasm";
 import { ENVELOPE_KERNEL_BASE64 } from "./tempo-envelope-wasm-binary";
+import { createEnvelopeKernel, loadEnvelopeKernelExports } from "./tempo-envelope-wasm";
 
 const binaryPath = path.join(import.meta.dir, "tempo-envelope-wasm-binary.ts");
 
@@ -43,5 +44,80 @@ describe("envelope kernel binary", () => {
     expect(source).not.toContain("/Users/");
     const bytes = Buffer.from(ENVELOPE_KERNEL_BASE64, "base64");
     expect(wasmSectionIds(bytes)).not.toContain(0);
+  });
+});
+
+describe("envelope kernel argument validation", () => {
+  test("exports reject invalid slot, geometry, scale, and lifecycle arguments", () => {
+    const exports = loadEnvelopeKernelExports();
+    expect(exports).not.toBeNull();
+    const ffi = exports!;
+    expect(ffi.init_slot(-1, 256, 110, 100)).toBe(-1);
+    expect(ffi.init_slot(4, 256, 110, 100)).toBe(-1);
+    expect(ffi.release_slot(-1)).toBe(-1);
+    expect(ffi.release_slot(4)).toBe(-1);
+    expect(ffi.process_chunk(-1)).toBe(-1);
+    expect(ffi.input_ptr(-1)).toBe(0);
+    expect(ffi.scale_ptr(4)).toBe(0);
+    const slot = ffi.alloc_slot();
+    expect(slot).toBeGreaterThanOrEqual(0);
+    expect(slot).toBeLessThan(4);
+    try {
+      expect(ffi.process_chunk(slot)).toBe(-1);
+      expect(ffi.init_slot(slot, 48, 110, 10)).toBe(-1);
+      expect(ffi.init_slot(slot, 16, 110, 5)).toBe(-1);
+      expect(ffi.init_slot(slot, 2048, 110, 5)).toBe(-1);
+      expect(ffi.init_slot(slot, 256, 0, 100)).toBe(-1);
+      expect(ffi.init_slot(slot, 256, -3, 100)).toBe(-1);
+      expect(ffi.init_slot(slot, 256, 110, 0)).toBe(-1);
+      expect(ffi.init_slot(slot, 256, 110, 128)).toBe(-1);
+      expect(ffi.init_slot(slot, 1024, 100000, 100)).toBe(-1);
+      const scaleView = new Float32Array(ffi.memory.buffer, ffi.scale_ptr(slot), 1);
+      scaleView[0] = 0;
+      expect(ffi.init_slot(slot, 256, 110, 100)).toBe(-1);
+      scaleView[0] = Number.NaN;
+      expect(ffi.init_slot(slot, 256, 110, 100)).toBe(-1);
+      scaleView[0] = 0.15625;
+      expect(ffi.init_slot(slot, 256, 110, 100)).toBeGreaterThanOrEqual(4);
+      expect(ffi.process_chunk(slot)).toBe(0);
+      expect(ffi.release_slot(slot)).toBe(0);
+      expect(ffi.release_slot(slot)).toBe(-1);
+      expect(ffi.process_chunk(slot)).toBe(-1);
+      expect(ffi.input_ptr(slot)).toBe(0);
+    } finally {
+      ffi.release_slot(slot);
+    }
+  });
+
+  test("acquire rejects invalid geometry and bounds slot allocation", () => {
+    const exports = loadEnvelopeKernelExports();
+    expect(exports).not.toBeNull();
+    const kernel = createEnvelopeKernel(exports!);
+    expect(kernel.acquire(11025, 48, 110)).toBeNull();
+    expect(kernel.acquire(11025, 16, 110)).toBeNull();
+    expect(kernel.acquire(11025, 2048, 110)).toBeNull();
+    expect(kernel.acquire(11025, 256, 0)).toBeNull();
+    expect(kernel.acquire(11025, 256, -2)).toBeNull();
+    expect(kernel.acquire(11025, 256, 110.5)).toBeNull();
+    expect(kernel.acquire(0, 256, 110)).toBeNull();
+    expect(kernel.acquire(Number.NaN, 256, 110)).toBeNull();
+    expect(kernel.acquire(11025, 1024, 100000)).toBeNull();
+    expect(kernel.acquire(1e9, 32, 110)).toBeNull();
+    const slots = [];
+    for (let index = 0; index < 4; index += 1) {
+      const slot = kernel.acquire(11025, 256, 110);
+      expect(slot).not.toBeNull();
+      slots.push(slot!);
+    }
+    expect(kernel.acquire(11025, 256, 110)).toBeNull();
+    expect(slots[0]!.chunkFrames).toBeGreaterThanOrEqual(4);
+    expect(slots[0]!.chunkFrames % 4).toBe(0);
+    expect(slots[0]!.chunkFrames).toBeLessThanOrEqual(1020);
+    for (const slot of slots) slot.release();
+    slots[0]!.release();
+    const reused = kernel.acquire(11025, 256, 110);
+    expect(reused).not.toBeNull();
+    expect(reused!.chunkFrames).toBe(slots[0]!.chunkFrames);
+    reused!.release();
   });
 });

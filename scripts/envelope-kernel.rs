@@ -1,8 +1,10 @@
 #![no_std]
 
 use core::arch::wasm32::*;
+use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -12,6 +14,8 @@ fn panic(_info: &PanicInfo) -> ! {
 const SLOT_COUNT: usize = 4;
 const INPUT_CAP: usize = 49152;
 const FRAME_OUT_CAP: usize = 1024;
+const CHUNK_FRAME_CAP: usize = 1020;
+const MIN_FRAME: usize = 32;
 const MAX_FRAME: usize = 1024;
 const MAX_M: usize = MAX_FRAME / 2;
 const TABLE_LEN: usize = MAX_FRAME / 2 + 1;
@@ -34,11 +38,217 @@ const OFF_ZI: usize = OFF_ZR + MAX_M * 4 * 4;
 const OFF_PARAMS: usize = OFF_ZI + MAX_M * 4 * 4;
 const SLOT_STRIDE: usize = (OFF_PARAMS + 32 + 15) & !15;
 
-#[repr(C, align(16))]
-struct SlotMem([u8; SLOT_STRIDE * SLOT_COUNT]);
+const PARAM_FRAME_SIZE: usize = 0;
+const PARAM_HOP: usize = 1;
+const PARAM_MAX_BIN: usize = 2;
+const PARAM_M: usize = 3;
+const PARAM_LEVELS: usize = 4;
+const PARAM_CHUNK_FRAMES: usize = 5;
+const PARAM_SCALE: usize = 6;
+const PARAM_READY: usize = 7;
+const READY_MAGIC: i32 = 0x454e_564b;
 
-static mut SLOT_MEM: SlotMem = SlotMem([0; SLOT_STRIDE * SLOT_COUNT]);
-static mut SLOT_USED: u32 = 0;
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Slot([u8; SLOT_STRIDE]);
+
+struct Arena(UnsafeCell<[Slot; SLOT_COUNT]>);
+
+unsafe impl Sync for Arena {}
+
+const EMPTY_SLOT: Slot = Slot([0; SLOT_STRIDE]);
+static ARENA: Arena = Arena(UnsafeCell::new([EMPTY_SLOT; SLOT_COUNT]));
+static USED: AtomicU32 = AtomicU32::new(0);
+
+fn slot_index(slot: i32) -> Option<usize> {
+    if slot < 0 {
+        return None;
+    }
+    let index = slot as usize;
+    if index >= SLOT_COUNT {
+        return None;
+    }
+    Some(index)
+}
+
+fn slot_mut(slot: i32) -> Option<&'static mut Slot> {
+    let index = slot_index(slot)?;
+    if USED.load(Ordering::Relaxed) & (1u32 << index) == 0 {
+        return None;
+    }
+    let arena = unsafe { &mut *ARENA.0.get() };
+    arena.get_mut(index)
+}
+
+fn base_ptr(slot: &mut Slot) -> *mut u8 {
+    slot.0.as_mut_ptr()
+}
+
+fn offset_ptr<T>(base: *mut u8, offset: usize) -> *mut T {
+    unsafe { base.add(offset) as *mut T }
+}
+
+fn slot_f32_ptr(slot: i32, offset: usize) -> *mut f32 {
+    match slot_mut(slot) {
+        Some(slot_ref) => offset_ptr::<f32>(base_ptr(slot_ref), offset),
+        None => ptr::null_mut(),
+    }
+}
+
+fn valid_frame_size(frame_size: i32) -> Option<usize> {
+    if frame_size < MIN_FRAME as i32 || frame_size > MAX_FRAME as i32 {
+        return None;
+    }
+    let size = frame_size as usize;
+    if !size.is_power_of_two() {
+        return None;
+    }
+    Some(size)
+}
+
+fn chunk_frames_for(frame_size: usize, hop: usize) -> usize {
+    if frame_size >= INPUT_CAP || hop == 0 {
+        return 0;
+    }
+    let fit = (INPUT_CAP - frame_size) / hop + 1;
+    let capped = if fit < CHUNK_FRAME_CAP { fit } else { CHUNK_FRAME_CAP };
+    capped & !3
+}
+
+#[no_mangle]
+pub extern "C" fn alloc_slot() -> i32 {
+    let mut index = 0;
+    while index < SLOT_COUNT {
+        let bit = 1u32 << index;
+        if USED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            return index as i32;
+        }
+        index += 1;
+    }
+    -1
+}
+
+#[no_mangle]
+pub extern "C" fn release_slot(slot: i32) -> i32 {
+    let Some(index) = slot_index(slot) else {
+        return -1;
+    };
+    let bit = 1u32 << index;
+    if USED.load(Ordering::Relaxed) & bit == 0 {
+        return -1;
+    }
+    if let Some(slot_ref) = slot_mut(slot) {
+        let params = offset_ptr::<i32>(base_ptr(slot_ref), OFF_PARAMS);
+        unsafe { *params.add(PARAM_READY) = 0; }
+    }
+    USED.fetch_and(!bit, Ordering::Relaxed);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn input_ptr(slot: i32) -> *mut f32 {
+    slot_f32_ptr(slot, OFF_INPUT)
+}
+
+#[no_mangle]
+pub extern "C" fn flux_ptr(slot: i32) -> *mut f32 {
+    slot_f32_ptr(slot, OFF_FLUX)
+}
+
+#[no_mangle]
+pub extern "C" fn level_ptr(slot: i32) -> *mut f32 {
+    slot_f32_ptr(slot, OFF_LEVEL)
+}
+
+#[no_mangle]
+pub extern "C" fn window_ptr(slot: i32) -> *mut f32 {
+    slot_f32_ptr(slot, OFF_WINDOW)
+}
+
+#[no_mangle]
+pub extern "C" fn cos_ptr(slot: i32) -> *mut f32 {
+    slot_f32_ptr(slot, OFF_COS)
+}
+
+#[no_mangle]
+pub extern "C" fn sin_ptr(slot: i32) -> *mut f32 {
+    slot_f32_ptr(slot, OFF_SIN)
+}
+
+#[no_mangle]
+pub extern "C" fn weights_ptr(slot: i32) -> *mut f32 {
+    slot_f32_ptr(slot, OFF_WEIGHTS)
+}
+
+#[no_mangle]
+pub extern "C" fn scale_ptr(slot: i32) -> *mut f32 {
+    slot_f32_ptr(slot, OFF_PARAMS + PARAM_SCALE * 4)
+}
+
+#[no_mangle]
+pub extern "C" fn input_capacity() -> i32 {
+    INPUT_CAP as i32
+}
+
+#[no_mangle]
+pub extern "C" fn init_slot(slot: i32, frame_size: i32, hop: i32, max_bin: i32) -> i32 {
+    let Some(slot_ref) = slot_mut(slot) else {
+        return -1;
+    };
+    let Some(frame_size) = valid_frame_size(frame_size) else {
+        return -1;
+    };
+    if hop <= 0 {
+        return -1;
+    }
+    let hop = hop as usize;
+    let m = frame_size >> 1;
+    if max_bin < 1 || max_bin as usize >= m {
+        return -1;
+    }
+    let max_bin = max_bin as usize;
+    let base = base_ptr(slot_ref);
+    let params = offset_ptr::<i32>(base, OFF_PARAMS);
+    let scale = unsafe { *(offset_ptr::<f32>(base, OFF_PARAMS + PARAM_SCALE * 4) as *const f32) };
+    if !scale.is_finite() || scale <= 0.0 {
+        return -1;
+    }
+    let chunk_frames = chunk_frames_for(frame_size, hop);
+    if chunk_frames < 4 {
+        return -1;
+    }
+    let levels = m.trailing_zeros();
+    unsafe {
+        *params.add(PARAM_FRAME_SIZE) = frame_size as i32;
+        *params.add(PARAM_HOP) = hop as i32;
+        *params.add(PARAM_MAX_BIN) = max_bin as i32;
+        *params.add(PARAM_M) = m as i32;
+        *params.add(PARAM_LEVELS) = levels as i32;
+        *params.add(PARAM_CHUNK_FRAMES) = chunk_frames as i32;
+    }
+    let rev = offset_ptr::<u16>(base, OFF_REV);
+    let mut index = 0;
+    while index < m {
+        let mut x = index;
+        let mut reversed = 0;
+        let mut bit = 0;
+        while bit < levels {
+            reversed = (reversed << 1) | (x & 1);
+            x >>= 1;
+            bit += 1;
+        }
+        unsafe { *rev.add(index) = reversed as u16; }
+        index += 1;
+    }
+    let prev = offset_ptr::<f32>(base, OFF_PREV);
+    let mut bin = 0;
+    while bin <= max_bin {
+        unsafe { *prev.add(bin) = 0.0; }
+        bin += 1;
+    }
+    unsafe { *params.add(PARAM_READY) = READY_MAGIC; }
+    chunk_frames as i32
+}
 
 struct Plan {
     frame_size: usize,
@@ -56,127 +266,6 @@ struct Plan {
     rev: *const u16,
     zr: *mut f32,
     zi: *mut f32,
-}
-
-unsafe fn slot_base(slot: i32) -> *mut u8 {
-    (ptr::addr_of_mut!(SLOT_MEM) as *mut u8).add(slot as usize * SLOT_STRIDE)
-}
-
-unsafe fn at_f32(base: *mut u8, off: usize) -> *mut f32 {
-    base.add(off) as *mut f32
-}
-
-#[no_mangle]
-pub extern "C" fn alloc_slot() -> i32 {
-    unsafe {
-        let used = ptr::read(ptr::addr_of!(SLOT_USED));
-        let mut index = 0;
-        while index < SLOT_COUNT {
-            let bit = 1u32 << index;
-            if used & bit == 0 {
-                ptr::write(ptr::addr_of_mut!(SLOT_USED), used | bit);
-                return index as i32;
-            }
-            index += 1;
-        }
-        -1
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn release_slot(slot: i32) {
-    unsafe {
-        let used = ptr::read(ptr::addr_of!(SLOT_USED));
-        ptr::write(
-            ptr::addr_of_mut!(SLOT_USED),
-            used & !(1u32 << (slot as u32)),
-        );
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn input_ptr(slot: i32) -> *mut f32 {
-    unsafe { at_f32(slot_base(slot), OFF_INPUT) }
-}
-
-#[no_mangle]
-pub extern "C" fn flux_ptr(slot: i32) -> *mut f32 {
-    unsafe { at_f32(slot_base(slot), OFF_FLUX) }
-}
-
-#[no_mangle]
-pub extern "C" fn level_ptr(slot: i32) -> *mut f32 {
-    unsafe { at_f32(slot_base(slot), OFF_LEVEL) }
-}
-
-#[no_mangle]
-pub extern "C" fn window_ptr(slot: i32) -> *mut f32 {
-    unsafe { at_f32(slot_base(slot), OFF_WINDOW) }
-}
-
-#[no_mangle]
-pub extern "C" fn cos_ptr(slot: i32) -> *mut f32 {
-    unsafe { at_f32(slot_base(slot), OFF_COS) }
-}
-
-#[no_mangle]
-pub extern "C" fn sin_ptr(slot: i32) -> *mut f32 {
-    unsafe { at_f32(slot_base(slot), OFF_SIN) }
-}
-
-#[no_mangle]
-pub extern "C" fn weights_ptr(slot: i32) -> *mut f32 {
-    unsafe { at_f32(slot_base(slot), OFF_WEIGHTS) }
-}
-
-#[no_mangle]
-pub extern "C" fn input_capacity() -> i32 {
-    INPUT_CAP as i32
-}
-
-#[no_mangle]
-pub extern "C" fn scale_ptr(slot: i32) -> *mut f32 {
-    unsafe { at_f32(slot_base(slot), OFF_PARAMS + 24) }
-}
-
-#[no_mangle]
-pub extern "C" fn init_slot(slot: i32, frame_size: i32, hop: i32, max_bin: i32) {
-    unsafe {
-        let base = slot_base(slot);
-        let params = at_f32(base, OFF_PARAMS) as *mut i32;
-        let m = frame_size >> 1;
-        let mut levels = 0;
-        let mut size = m;
-        while size > 1 {
-            levels += 1;
-            size >>= 1;
-        }
-        *params.add(0) = frame_size;
-        *params.add(1) = hop;
-        *params.add(2) = max_bin;
-        *params.add(3) = m;
-        *params.add(4) = levels;
-        let rev = base.add(OFF_REV) as *mut u16;
-        let mut index = 0;
-        while index < m {
-            let mut x = index;
-            let mut reversed = 0;
-            let mut bit = 0;
-            while bit < levels {
-                reversed = (reversed << 1) | (x & 1);
-                x >>= 1;
-                bit += 1;
-            }
-            *rev.add(index as usize) = reversed as u16;
-            index += 1;
-        }
-        let prev = at_f32(base, OFF_PREV);
-        let mut bin = 0;
-        while bin <= max_bin {
-            *prev.add(bin as usize) = 0.0;
-            bin += 1;
-        }
-    }
 }
 
 #[inline(always)]
@@ -233,15 +322,6 @@ unsafe fn window_pair(
 }
 
 #[inline(always)]
-fn frame_offset(j0: usize, lane: usize, frame_count: usize, hop: usize) -> usize {
-    let mut frame = j0 + lane;
-    if frame >= frame_count {
-        frame = frame_count - 1;
-    }
-    frame * hop
-}
-
-#[inline(always)]
 fn horizontal_sum(v: v128) -> f32 {
     f32x4_extract_lane::<0>(v)
         + f32x4_extract_lane::<1>(v)
@@ -250,12 +330,12 @@ fn horizontal_sum(v: v128) -> f32 {
 }
 
 #[inline(always)]
-unsafe fn fill_group(plan: &Plan, j0: usize, frame_count: usize) {
+unsafe fn fill_group(plan: &Plan, j0: usize) {
     let m = plan.m;
-    let off0 = frame_offset(j0, 0, frame_count, plan.hop);
-    let off1 = frame_offset(j0, 1, frame_count, plan.hop);
-    let off2 = frame_offset(j0, 2, frame_count, plan.hop);
-    let off3 = frame_offset(j0, 3, frame_count, plan.hop);
+    let off0 = j0 * plan.hop;
+    let off1 = (j0 + 1) * plan.hop;
+    let off2 = (j0 + 2) * plan.hop;
+    let off3 = (j0 + 3) * plan.hop;
     let even_window = plan.window;
     let odd_window = plan.window.add(m);
     let mut raw0 = f32x4_splat(0.0);
@@ -438,37 +518,53 @@ unsafe fn flux_group(plan: &Plan, j0: usize, scale: f32) {
 }
 
 #[no_mangle]
-pub extern "C" fn process_chunk(slot: i32, frame_count: i32) {
-    unsafe {
-        let base = slot_base(slot);
-        let params = at_f32(base, OFF_PARAMS) as *const i32;
-        let frame_size = *params.add(0) as usize;
-        let plan = Plan {
-            frame_size,
-            hop: *params.add(1) as usize,
-            max_bin: *params.add(2) as usize,
-            m: *params.add(3) as usize,
-            inbuf: at_f32(base, OFF_INPUT) as *const f32,
-            out_flux: at_f32(base, OFF_FLUX),
-            out_level: at_f32(base, OFF_LEVEL),
-            window: at_f32(base, OFF_WINDOW) as *const f32,
-            cos_t: at_f32(base, OFF_COS) as *const f32,
-            sin_t: at_f32(base, OFF_SIN) as *const f32,
-            weights: at_f32(base, OFF_WEIGHTS) as *const f32,
-            prev: at_f32(base, OFF_PREV),
-            rev: base.add(OFF_REV) as *const u16,
-            zr: at_f32(base, OFF_ZR),
-            zi: at_f32(base, OFF_ZI),
-        };
-        let count = frame_count as usize;
-        let scale = *at_f32(base, OFF_PARAMS).add(6);
-        let mut j0 = 0;
-        while j0 < count {
-            fill_group(&plan, j0, count);
+pub extern "C" fn process_chunk(slot: i32) -> i32 {
+    let Some(slot_ref) = slot_mut(slot) else {
+        return -1;
+    };
+    let base = base_ptr(slot_ref);
+    let params = offset_ptr::<i32>(base, OFF_PARAMS);
+    if unsafe { *params.add(PARAM_READY) } != READY_MAGIC {
+        return -1;
+    }
+    let frame_size = unsafe { *params.add(PARAM_FRAME_SIZE) } as usize;
+    let hop = unsafe { *params.add(PARAM_HOP) } as usize;
+    let max_bin = unsafe { *params.add(PARAM_MAX_BIN) } as usize;
+    let m = unsafe { *params.add(PARAM_M) } as usize;
+    let chunk_frames = unsafe { *params.add(PARAM_CHUNK_FRAMES) } as usize;
+    let scale = unsafe { *(params.add(PARAM_SCALE) as *const f32) };
+    debug_assert!(frame_size >= MIN_FRAME && frame_size <= MAX_FRAME && frame_size.is_power_of_two());
+    debug_assert!(hop > 0);
+    debug_assert!(max_bin >= 1 && max_bin < m);
+    debug_assert_eq!(m, frame_size >> 1);
+    debug_assert!(chunk_frames >= 4 && chunk_frames <= CHUNK_FRAME_CAP && chunk_frames % 4 == 0);
+    debug_assert!((chunk_frames - 1) * hop + frame_size <= INPUT_CAP);
+    let plan = Plan {
+        frame_size,
+        hop,
+        max_bin,
+        m,
+        inbuf: offset_ptr::<f32>(base, OFF_INPUT) as *const f32,
+        out_flux: offset_ptr::<f32>(base, OFF_FLUX),
+        out_level: offset_ptr::<f32>(base, OFF_LEVEL),
+        window: offset_ptr::<f32>(base, OFF_WINDOW) as *const f32,
+        cos_t: offset_ptr::<f32>(base, OFF_COS) as *const f32,
+        sin_t: offset_ptr::<f32>(base, OFF_SIN) as *const f32,
+        weights: offset_ptr::<f32>(base, OFF_WEIGHTS) as *const f32,
+        prev: offset_ptr::<f32>(base, OFF_PREV),
+        rev: offset_ptr::<u16>(base, OFF_REV) as *const u16,
+        zr: offset_ptr::<f32>(base, OFF_ZR),
+        zi: offset_ptr::<f32>(base, OFF_ZI),
+    };
+    let mut j0 = 0;
+    while j0 < chunk_frames {
+        unsafe {
+            fill_group(&plan, j0);
             bit_reverse(&plan);
             fft_group(&plan);
             flux_group(&plan, j0, scale);
-            j0 += 4;
         }
+        j0 += 4;
     }
+    0
 }

@@ -92,7 +92,7 @@ function* wasmChunkGenerator(input: ChunkInput, slot: EnvelopeKernelSlot): Gener
       const count = Math.min(slot.chunkFrames, input.totalFrames - base);
       const sampleStart = base * input.hop - half;
       copyChunkInput(input.samples, sampleStart, (count - 1) * input.hop + input.frameSize, slot.inputView);
-      slot.process(count);
+      slot.process();
       input.flux.set(slot.fluxView.subarray(0, count), base);
       input.level.set(slot.levelView.subarray(0, count), base);
       input.onProgress?.((base + count) / input.totalFrames);
