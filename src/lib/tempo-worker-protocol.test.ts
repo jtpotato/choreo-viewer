@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { computeOnsetEnvelope } from "./tempo-envelope";
 import type { OnsetEnvelope, TempoAnalysis } from "./tempo-types";
 import { runWorkerJob } from "./tempo-worker-client";
-import type { WorkerJob, WorkerRequest, WorkerResultMap } from "./tempo-worker-protocol";
+import type { WorkerJob, WorkerReply, WorkerRequest, WorkerResultMap } from "./tempo-worker-protocol";
 
 interface PostedJob {
   worker: FakeWorker;
@@ -30,7 +30,7 @@ class FakeWorker {
     this.terminated = true;
   }
 
-  reply(data: unknown): void {
+  reply(data: WorkerReply<unknown>): void {
     this.onmessage?.({ data });
   }
 

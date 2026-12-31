@@ -1,5 +1,6 @@
 import type {
   WorkerJob,
+  WorkerJobOf,
   WorkerReply,
   WorkerRequest,
   WorkerResultMap,
@@ -87,7 +88,7 @@ function handleReply<R>(reply: WorkerReply<R> | null, id: number, options: Worke
 }
 
 export function runWorkerJob<J extends WorkerJob>(
-  job: J,
+  job: J & Record<Exclude<keyof J, keyof WorkerJobOf<J["type"]>>, never>,
   options: WorkerRequestOptions = {},
 ): Promise<WorkerOutcome<WorkerResultMap[J["type"]]>> {
   type Result = WorkerResultMap[J["type"]];

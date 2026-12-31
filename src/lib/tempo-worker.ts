@@ -8,14 +8,18 @@ import { onsetEnvelopeGenerator } from "./tempo-envelope";
 import { driveSync } from "./tempo-scheduler";
 import type {
   DecodeJob,
+  WorkerDoneReply,
+  WorkerErrorReply,
   WorkerJobType,
+  WorkerProgressReply,
+  WorkerReply,
   WorkerRequest,
   WorkerRequestOf,
   WorkerResultMap,
 } from "./tempo-worker-protocol";
 
 interface WorkerScope {
-  postMessage(message: unknown, transfer?: Transferable[]): void;
+  postMessage(message: WorkerReply<unknown>, transfer?: Transferable[]): void;
   onmessage: ((event: MessageEvent) => void) | null;
 }
 
@@ -37,19 +41,22 @@ const DECODE_QUEUE_LIMIT = 64;
 const PROGRESS_INTERVAL_MS = 60;
 
 function postProgress(id: number, fraction: number): void {
-  scope.postMessage({ type: "progress", id, fraction });
+  const reply: WorkerProgressReply = { type: "progress", id, fraction };
+  scope.postMessage(reply);
 }
 
 function postError(id: number, error: unknown): void {
-  scope.postMessage({ type: "error", id, message: error instanceof Error ? error.message : String(error) });
+  const reply: WorkerErrorReply = { type: "error", id, message: error instanceof Error ? error.message : String(error) };
+  scope.postMessage(reply);
 }
 
 function postDone<K extends WorkerJobType>(
-  job: { id: number; type: K },
+  job: WorkerRequestOf<K>,
   result: WorkerResultMap[K],
   transfer?: Transferable[],
 ): void {
-  scope.postMessage({ type: "done", id: job.id, result }, transfer);
+  const reply: WorkerDoneReply<WorkerResultMap[K]> = { type: "done", id: job.id, result };
+  scope.postMessage(reply, transfer);
 }
 
 function createDecodeState(job: WorkerRequestOf<"decode">): DecodeState {

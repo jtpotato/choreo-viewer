@@ -38,6 +38,7 @@ export interface AnalyzeJob {
 
 export type WorkerJob = DecodeJob | EnvelopeJob | AnalyzeJob;
 export type WorkerJobType = WorkerJob["type"];
+export type WorkerJobOf<K extends WorkerJobType> = Extract<WorkerJob, { type: K }>;
 
 export interface WorkerResultMap {
   decode: { samples: Float32Array };
