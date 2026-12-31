@@ -10,6 +10,7 @@
     "test": "bun scripts/timed.ts test bun test",
     "sim": "bun sim/run.ts",
     "sim:media": "bun scripts/make-sim-media.ts",
+    "build:wasm": "bun scripts/build-envelope-wasm.ts",
     "typecheck": "bun scripts/timed.ts typecheck bunx tsc --noEmit"
   },
   "dependencies": {
