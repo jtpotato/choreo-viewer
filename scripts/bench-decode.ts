@@ -22,7 +22,6 @@ interface TrackSpec {
 }
 
 interface MeasureResult {
-  mode: string;
   decodeMs: number;
   envelopeMs: number;
   analyzeMs: number;
@@ -33,7 +32,6 @@ interface MeasureResult {
   beats: number;
   confidence: number;
   progressOk: boolean;
-  analysisJson: string | null;
 }
 
 const TRACKS: TrackSpec[] = [
@@ -80,17 +78,15 @@ async function buildBundle(entry: string, name: string): Promise<void> {
 
 async function buildBundles(): Promise<void> {
   await buildBundle("src/lib/tempo-analysis.ts", "tempo-analysis.js");
-  await buildBundle("scripts/prototype/tempo-offload.ts", "tempo-offload.js");
   await buildBundle("src/lib/tempo-worker.ts", "tempo-worker.js");
 }
 
 function pageHtml(): string {
   return `<!doctype html><html><body><script type="module">
-import * as main from "/bundle/tempo-analysis.js";
-import * as offload from "/bundle/tempo-offload.js";
-window.__mod = { main, offload };
+import * as mod from "/bundle/tempo-analysis.js";
+window.__mod = mod;
 window.__ready = true;
-window.__measure = async (mode, url, duration) => {
+window.__measure = async (url, duration) => {
   const progress = [];
   const stages = {};
   let peak = 0;
@@ -103,8 +99,7 @@ window.__measure = async (mode, url, duration) => {
     onProgress: (fraction) => progress.push(fraction),
     onStage: (stage) => { stages[stage] = performance.now() - t0; },
   };
-  const analyze = mode === "tempo" ? window.__mod.main.analyzeTempo : window.__mod.offload.analyzeTempoOffloaded;
-  const analysis = await analyze({ url, duration }, callbacks);
+  const analysis = await window.__mod.analyzeTempo({ url, duration }, callbacks);
   const totalMs = performance.now() - t0;
   clearInterval(timer);
   const after = performance.memory ? performance.memory.usedJSHeapSize : 0;
@@ -112,7 +107,6 @@ window.__measure = async (mode, url, duration) => {
   const decodeEnd = stages.analyze ?? totalMs;
   const envelopeEnd = stages.track ?? totalMs;
   return {
-    mode,
     decodeMs: Math.round(decodeEnd),
     envelopeMs: Math.round(envelopeEnd - decodeEnd),
     analyzeMs: Math.round(totalMs - envelopeEnd),
@@ -123,7 +117,6 @@ window.__measure = async (mode, url, duration) => {
     beats: analysis?.beatTimes?.length ?? 0,
     confidence: analysis?.confidence ?? 0,
     progressOk: progress.length > 0 && progress.every((v, i) => i === 0 || v >= progress[i - 1] - 1e-9) && progress[progress.length - 1] >= 0.99,
-    analysisJson: analysis ? JSON.stringify(analysis) : null,
   };
 };
 </script></body></html>`;
@@ -136,8 +129,8 @@ function startServer(): ReturnType<typeof Bun.serve> {
     fetch(request) {
       const url = new URL(request.url);
       if (url.pathname === "/") return new Response(pageHtml(), { headers: { "content-type": "text/html" } });
-      if (url.pathname === "/bundle/tempo-analysis.js" || url.pathname === "/bundle/tempo-offload.js") {
-        return new Response(Bun.file(path.join(BUNDLE_DIR, path.basename(url.pathname))), {
+      if (url.pathname === "/bundle/tempo-analysis.js") {
+        return new Response(Bun.file(path.join(BUNDLE_DIR, "tempo-analysis.js")), {
           headers: { "content-type": "text/javascript" },
         });
       }
@@ -161,10 +154,9 @@ function checkResult(result: MeasureResult, spec: TrackSpec): boolean {
   return result.segments === 1 && bpmOk && beatsOk && result.confidence >= 0.5 && result.progressOk;
 }
 
-function printResult(spec: TrackSpec, result: MeasureResult, status: string, equivalence: string): void {
+function printResult(spec: TrackSpec, result: MeasureResult, ok: boolean): void {
   const columns = [
     spec.label.padEnd(6),
-    result.mode.padEnd(11),
     `${result.decodeMs}ms`.padStart(9),
     `${result.envelopeMs}ms`.padStart(9),
     `${result.analyzeMs}ms`.padStart(9),
@@ -172,45 +164,21 @@ function printResult(spec: TrackSpec, result: MeasureResult, status: string, equ
     `${result.peakMb}MB`.padStart(9),
     result.bpm.toFixed(2).padStart(7),
     String(result.beats).padStart(6),
-    equivalence.padEnd(6),
-    status,
+    ok ? "ok" : "FAIL",
   ];
   console.log(columns.join("  "));
 }
 
 type BenchWindow = {
   __ready?: boolean;
-  __measure: (mode: string, url: string, duration: number) => Promise<MeasureResult>;
+  __measure: (url: string, duration: number) => Promise<MeasureResult>;
 };
 
-async function measureOnce(page: Page, spec: TrackSpec, mode: string): Promise<MeasureResult> {
+async function measureOnce(page: Page, spec: TrackSpec): Promise<MeasureResult> {
   return page.evaluate(
-    ({ mode: selected, url, duration }) => (window as unknown as BenchWindow).__measure(selected, url, duration),
-    { mode, url: `/media/${spec.file}`, duration: spec.seconds },
+    ({ url, duration }) => (window as unknown as BenchWindow).__measure(url, duration),
+    { url: `/media/${spec.file}`, duration: spec.seconds },
   );
-}
-
-async function measureTrack(page: Page, spec: TrackSpec, modes: string[]): Promise<number> {
-  let failures = 0;
-  let reference: string | null = null;
-  let hasReference = false;
-  for (const mode of modes) {
-    const result = await measureOnce(page, spec, mode);
-    const accuracyOk = checkResult(result, spec);
-    let equivalence = "-";
-    let same = true;
-    if (!hasReference) {
-      reference = result.analysisJson;
-      hasReference = true;
-    } else {
-      same = result.analysisJson === reference;
-      equivalence = same ? "same" : "DIFF";
-    }
-    const status = !accuracyOk ? "FAIL" : same ? "ok" : "DIVERGED";
-    if (!accuracyOk || !same) failures += 1;
-    printResult(spec, result, status, equivalence);
-  }
-  return failures;
 }
 
 async function run(): Promise<number> {
@@ -228,13 +196,18 @@ async function run(): Promise<number> {
     await page.goto(`http://127.0.0.1:${server.port}/`);
     await page.waitForFunction(() => (window as unknown as BenchWindow).__ready === true);
     console.log("browser decode bench (headless Chrome, 48 kHz stereo AAC MP4)");
-    console.log(["track ", "mode       ", "  decode ", " envelope", "  analyze", "    total", "   peak  ", "    bpm", " beats", "equiv ", "checks"].join("  "));
-    for (const spec of TRACKS) failures += await measureTrack(page, spec, ["tempo", "offloaded"]);
+    console.log(["track ", "  decode ", " envelope", "  analyze", "    total", "   peak  ", "    bpm", " beats", "checks"].join("  "));
+    for (const spec of TRACKS) {
+      const result = await measureOnce(page, spec);
+      const ok = checkResult(result, spec);
+      if (!ok) failures += 1;
+      printResult(spec, result, ok);
+    }
   } finally {
     await browser.close();
     server.stop();
   }
-  console.log(failures === 0 ? "\nall accuracy and equivalence checks passed" : `\n${failures} check(s) failed`);
+  console.log(failures === 0 ? "\nall accuracy checks passed" : `\n${failures} accuracy check(s) failed`);
   return failures === 0 ? 0 : 1;
 }
 

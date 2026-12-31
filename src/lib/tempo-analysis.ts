@@ -1,8 +1,6 @@
-import { analyzeEnvelopeGenerator } from "./tempo-analyze";
 import { createReporter, emitStage } from "./tempo-callbacks";
 import { loadAudioSamples } from "./tempo-decode";
-import { onsetEnvelopeGenerator } from "./tempo-envelope";
-import { driveAsync } from "./tempo-scheduler";
+import { analyzeEnvelopeOffloaded, computeOnsetEnvelopeOffloaded } from "./tempo-offload";
 import { analyzeTempoStreaming } from "./tempo-streaming";
 import type { TempoAnalysis, TempoAnalysisCallbacks, TempoSource } from "./tempo-types";
 
@@ -49,21 +47,17 @@ export async function analyzeTempo(
     }
     emitStage(callbacks, "analyze");
     report(0.3);
-    const envelope = await driveAsync(
-      onsetEnvelopeGenerator(decoded.samples, decoded.sampleRate, decoded.duration, {
-        onProgress: (fraction) => report(0.3 + 0.4 * fraction),
-      }),
+    const envelope = await computeOnsetEnvelopeOffloaded(decoded.samples, decoded.sampleRate, decoded.duration, {
       signal,
-    );
+      onProgress: (fraction) => report(0.3 + 0.4 * fraction),
+    });
     if (!envelope || signal?.aborted) return null;
     emitStage(callbacks, "track");
     report(0.72);
-    const analysis = await driveAsync(
-      analyzeEnvelopeGenerator(envelope, decoded.duration, {
-        onProgress: (fraction) => report(0.72 + 0.28 * fraction),
-      }),
+    const analysis = await analyzeEnvelopeOffloaded(envelope, decoded.duration, {
       signal,
-    );
+      onProgress: (fraction) => report(0.72 + 0.28 * fraction),
+    });
     if (signal?.aborted) return null;
     report(1, true);
     return analysis;
