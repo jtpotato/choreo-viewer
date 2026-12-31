@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium, type Page } from "playwright-core";
@@ -33,6 +33,7 @@ interface MeasureResult {
   beats: number;
   confidence: number;
   progressOk: boolean;
+  analysisJson: string | null;
 }
 
 const TRACKS: TrackSpec[] = [
@@ -65,77 +66,29 @@ function ensureTrack(spec: TrackSpec): string {
   return filePath;
 }
 
-function entrySource(hasOffload: boolean): string {
-  const lines = [`export { analyzeTempo } from ${JSON.stringify(path.join(ROOT, "src/lib/tempo-analysis"))};`];
-  if (!hasOffload) return lines.join("\n");
-  lines.push(
-    `export { loadAudioSamples } from ${JSON.stringify(path.join(ROOT, "src/lib/tempo-decode"))};`,
-    `export { computeOnsetEnvelopeOffloaded, analyzeEnvelopeOffloaded } from ${JSON.stringify(path.join(ROOT, "src/lib/tempo-offload"))};`,
-    `import { createReporter, emitStage } from ${JSON.stringify(path.join(ROOT, "src/lib/tempo-callbacks"))};`,
-    `import { loadAudioSamples } from ${JSON.stringify(path.join(ROOT, "src/lib/tempo-decode"))};`,
-    `import { computeOnsetEnvelopeOffloaded, analyzeEnvelopeOffloaded } from ${JSON.stringify(path.join(ROOT, "src/lib/tempo-offload"))};`,
-    `import { analyzeTempoStreaming } from ${JSON.stringify(path.join(ROOT, "src/lib/tempo-streaming"))};`,
-    "export async function analyzeTempoProposed(source, callbacks, signal) {",
-    "  const report = createReporter(callbacks, signal);",
-    "  if (signal?.aborted) return null;",
-    "  try {",
-    '    emitStage(callbacks, "decode");',
-    "    report(0, true);",
-    "    const decoded = await loadAudioSamples(source, report, signal);",
-    "    if (signal?.aborted) return null;",
-    '    if (decoded.kind === "fallback") return analyzeTempoStreaming(source, callbacks, signal);',
-    '    if (decoded.kind === "failed") { report(1, true); return null; }',
-    '    emitStage(callbacks, "analyze");',
-    "    report(0.3);",
-    "    const envelope = await computeOnsetEnvelopeOffloaded(decoded.samples, decoded.sampleRate, decoded.duration, {",
-    "      signal,",
-    "      onProgress: (fraction) => report(0.3 + 0.4 * fraction),",
-    "    });",
-    "    if (!envelope || signal?.aborted) return null;",
-    '    emitStage(callbacks, "track");',
-    "    report(0.72);",
-    "    const analysis = await analyzeEnvelopeOffloaded(envelope, decoded.duration, {",
-    "      signal,",
-    "      onProgress: (fraction) => report(0.72 + 0.28 * fraction),",
-    "    });",
-    "    if (signal?.aborted) return null;",
-    "    report(1, true);",
-    "    return analysis;",
-    "  } catch {",
-    "    return null;",
-    "  }",
-    "}",
-  );
-  return lines.join("\n");
+async function buildBundle(entry: string, name: string): Promise<void> {
+  mkdirSync(BUNDLE_DIR, { recursive: true });
+  const result = await Bun.build({
+    entrypoints: [path.join(ROOT, entry)],
+    outdir: BUNDLE_DIR,
+    target: "browser",
+    format: "esm",
+    naming: name,
+  });
+  if (!result.success) throw new Error(result.logs.map((log) => String(log)).join("\n"));
 }
 
-async function buildBundle(hasOffload: boolean): Promise<void> {
-  mkdirSync(BUNDLE_DIR, { recursive: true });
-  const entry = path.join(BUNDLE_DIR, "entry.ts");
-  writeFileSync(entry, `${entrySource(hasOffload)}\n`);
-  const main = await Bun.build({
-    entrypoints: [entry],
-    outdir: BUNDLE_DIR,
-    target: "browser",
-    format: "esm",
-    naming: "tempo-analysis.js",
-  });
-  if (!main.success) throw new Error(main.logs.map((log) => String(log)).join("\n"));
-  if (!hasOffload) return;
-  const worker = await Bun.build({
-    entrypoints: [path.join(ROOT, "src/lib/tempo-worker.ts")],
-    outdir: BUNDLE_DIR,
-    target: "browser",
-    format: "esm",
-    naming: "tempo-worker.js",
-  });
-  if (!worker.success) throw new Error(worker.logs.map((log) => String(log)).join("\n"));
+async function buildBundles(): Promise<void> {
+  await buildBundle("src/lib/tempo-analysis.ts", "tempo-analysis.js");
+  await buildBundle("scripts/prototype/tempo-offload.ts", "tempo-offload.js");
+  await buildBundle("src/lib/tempo-worker.ts", "tempo-worker.js");
 }
 
 function pageHtml(): string {
   return `<!doctype html><html><body><script type="module">
-import * as mod from "/bundle/tempo-analysis.js";
-window.__mod = mod;
+import * as main from "/bundle/tempo-analysis.js";
+import * as offload from "/bundle/tempo-offload.js";
+window.__mod = { main, offload };
 window.__ready = true;
 window.__measure = async (mode, url, duration) => {
   const progress = [];
@@ -150,9 +103,8 @@ window.__measure = async (mode, url, duration) => {
     onProgress: (fraction) => progress.push(fraction),
     onStage: (stage) => { stages[stage] = performance.now() - t0; },
   };
-  let analysis = null;
-  if (mode === "tempo") analysis = await mod.analyzeTempo({ url, duration }, callbacks);
-  else analysis = await mod.analyzeTempoProposed({ url, duration }, callbacks);
+  const analyze = mode === "tempo" ? window.__mod.main.analyzeTempo : window.__mod.offload.analyzeTempoOffloaded;
+  const analysis = await analyze({ url, duration }, callbacks);
   const totalMs = performance.now() - t0;
   clearInterval(timer);
   const after = performance.memory ? performance.memory.usedJSHeapSize : 0;
@@ -171,6 +123,7 @@ window.__measure = async (mode, url, duration) => {
     beats: analysis?.beatTimes?.length ?? 0,
     confidence: analysis?.confidence ?? 0,
     progressOk: progress.length > 0 && progress.every((v, i) => i === 0 || v >= progress[i - 1] - 1e-9) && progress[progress.length - 1] >= 0.99,
+    analysisJson: analysis ? JSON.stringify(analysis) : null,
   };
 };
 </script></body></html>`;
@@ -183,8 +136,10 @@ function startServer(): ReturnType<typeof Bun.serve> {
     fetch(request) {
       const url = new URL(request.url);
       if (url.pathname === "/") return new Response(pageHtml(), { headers: { "content-type": "text/html" } });
-      if (url.pathname === "/bundle/tempo-analysis.js") {
-        return new Response(Bun.file(path.join(BUNDLE_DIR, "tempo-analysis.js")), { headers: { "content-type": "text/javascript" } });
+      if (url.pathname === "/bundle/tempo-analysis.js" || url.pathname === "/bundle/tempo-offload.js") {
+        return new Response(Bun.file(path.join(BUNDLE_DIR, path.basename(url.pathname))), {
+          headers: { "content-type": "text/javascript" },
+        });
       }
       if (url.pathname === "/bundle/tempo-worker.ts" || url.pathname === "/bundle/tempo-worker.js") {
         if (!existsSync(workerPath)) return new Response("not found", { status: 404 });
@@ -206,7 +161,7 @@ function checkResult(result: MeasureResult, spec: TrackSpec): boolean {
   return result.segments === 1 && bpmOk && beatsOk && result.confidence >= 0.5 && result.progressOk;
 }
 
-function printResult(spec: TrackSpec, result: MeasureResult, ok: boolean): void {
+function printResult(spec: TrackSpec, result: MeasureResult, status: string, equivalence: string): void {
   const columns = [
     spec.label.padEnd(6),
     result.mode.padEnd(11),
@@ -217,7 +172,8 @@ function printResult(spec: TrackSpec, result: MeasureResult, ok: boolean): void 
     `${result.peakMb}MB`.padStart(9),
     result.bpm.toFixed(2).padStart(7),
     String(result.beats).padStart(6),
-    ok ? "ok" : "FAIL",
+    equivalence.padEnd(6),
+    status,
   ];
   console.log(columns.join("  "));
 }
@@ -236,19 +192,30 @@ async function measureOnce(page: Page, spec: TrackSpec, mode: string): Promise<M
 
 async function measureTrack(page: Page, spec: TrackSpec, modes: string[]): Promise<number> {
   let failures = 0;
+  let reference: string | null = null;
+  let hasReference = false;
   for (const mode of modes) {
     const result = await measureOnce(page, spec, mode);
-    const ok = checkResult(result, spec);
-    if (!ok) failures += 1;
-    printResult(spec, result, ok);
+    const accuracyOk = checkResult(result, spec);
+    let equivalence = "-";
+    let same = true;
+    if (!hasReference) {
+      reference = result.analysisJson;
+      hasReference = true;
+    } else {
+      same = result.analysisJson === reference;
+      equivalence = same ? "same" : "DIFF";
+    }
+    const status = !accuracyOk ? "FAIL" : same ? "ok" : "DIVERGED";
+    if (!accuracyOk || !same) failures += 1;
+    printResult(spec, result, status, equivalence);
   }
   return failures;
 }
 
 async function run(): Promise<number> {
-  const hasOffload = existsSync(path.join(ROOT, "src/lib/tempo-offload.ts"));
   for (const spec of TRACKS) ensureTrack(spec);
-  await buildBundle(hasOffload);
+  await buildBundles();
   const server = startServer();
   const browser = await chromium.launch({
     executablePath: resolveChromeExecutable(),
@@ -261,14 +228,13 @@ async function run(): Promise<number> {
     await page.goto(`http://127.0.0.1:${server.port}/`);
     await page.waitForFunction(() => (window as unknown as BenchWindow).__ready === true);
     console.log("browser decode bench (headless Chrome, 48 kHz stereo AAC MP4)");
-    console.log(["track ", "mode       ", "  decode ", " envelope", "  analyze", "    total", "   peak  ", "    bpm", " beats", "checks"].join("  "));
-    const modes = hasOffload ? ["tempo", "offloaded"] : ["tempo"];
-    for (const spec of TRACKS) failures += await measureTrack(page, spec, modes);
+    console.log(["track ", "mode       ", "  decode ", " envelope", "  analyze", "    total", "   peak  ", "    bpm", " beats", "equiv ", "checks"].join("  "));
+    for (const spec of TRACKS) failures += await measureTrack(page, spec, ["tempo", "offloaded"]);
   } finally {
     await browser.close();
     server.stop();
   }
-  console.log(failures === 0 ? "\nall accuracy checks passed" : `\n${failures} accuracy check(s) failed`);
+  console.log(failures === 0 ? "\nall accuracy and equivalence checks passed" : `\n${failures} check(s) failed`);
   return failures === 0 ? 0 : 1;
 }
 

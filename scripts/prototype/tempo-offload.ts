@@ -1,16 +1,20 @@
-import { analyzeEnvelopeGenerator } from "./tempo-analyze";
-import { onsetEnvelopeGenerator } from "./tempo-envelope";
-import { driveAsync } from "./tempo-scheduler";
-import type { OnsetEnvelope, TempoAnalysis } from "./tempo-types";
-import { isAborted } from "./tempo-util";
-import { maxWorkerCount, runWorkerJob, workersSupported, type WorkerOutcome } from "./tempo-worker-client";
+import { createReporter, emitStage } from "../../src/lib/tempo-callbacks";
+import { ENVELOPE_RATE } from "../../src/lib/tempo-constants";
+import { analyzeEnvelopeGenerator } from "../../src/lib/tempo-analyze";
+import { loadAudioSamples } from "../../src/lib/tempo-decode";
+import { onsetEnvelopeGenerator } from "../../src/lib/tempo-envelope";
+import { driveAsync } from "../../src/lib/tempo-scheduler";
+import { analyzeTempoStreaming } from "../../src/lib/tempo-streaming";
+import type { OnsetEnvelope, TempoAnalysis, TempoAnalysisCallbacks, TempoSource } from "../../src/lib/tempo-types";
+import { isAborted } from "../../src/lib/tempo-util";
+import { maxWorkerCount, runWorkerJob, workersSupported, type WorkerOutcome } from "../../src/lib/tempo-worker-client";
 
 export interface OffloadOptions {
   onProgress?: (fraction: number) => void;
   signal?: AbortSignal | undefined;
 }
 
-interface EnvelopeGeometry {
+export interface EnvelopeGeometry {
   hop: number;
   frameRate: number;
   halfWindow: number;
@@ -18,7 +22,7 @@ interface EnvelopeGeometry {
   padLeft: number;
 }
 
-interface EnvelopePlanChunk {
+export interface EnvelopePlanChunk {
   f0: number;
   coreLen: number;
   localCoreStart: number;
@@ -28,7 +32,7 @@ interface EnvelopePlanChunk {
   sliceDuration: number;
 }
 
-interface EnvelopePlan {
+export interface EnvelopePlan {
   frameRate: number;
   totalDuration: number;
   totalFrames: number;
@@ -42,9 +46,16 @@ interface EnvelopeProgress {
   onProgress: ((fraction: number) => void) | undefined;
 }
 
-function envelopeGeometry(sampleRate: number): EnvelopeGeometry {
-  const frameSize = sampleRate <= 12000 ? 512 : sampleRate <= 24000 ? 1024 : 2048;
-  const hop = Math.max(1, Math.round(sampleRate / 100));
+function frameSizeForRate(sampleRate: number): number {
+  const target = sampleRate / 55;
+  let size = 32;
+  while (size < target) size <<= 1;
+  return size;
+}
+
+export function envelopeGeometry(sampleRate: number): EnvelopeGeometry {
+  const frameSize = frameSizeForRate(sampleRate);
+  const hop = Math.max(1, Math.round(sampleRate / ENVELOPE_RATE));
   const frameRate = sampleRate / hop;
   const halfWindow = Math.max(1, Math.round(frameRate * 0.25));
   const halfSize = frameSize >> 1;
@@ -76,7 +87,7 @@ function buildEnvelopeChunk(input: EnvelopeChunkInput): EnvelopePlanChunk {
   return { f0, coreLen, localCoreStart, localTotalFrames, sampleStart, sampleEnd, sliceDuration };
 }
 
-function buildEnvelopePlan(
+export function buildEnvelopePlan(
   samples: Float32Array,
   sampleRate: number,
   duration: number | undefined,
@@ -133,7 +144,7 @@ function runEnvelopeChunk(input: EnvelopeChunkRun): Promise<WorkerOutcome<OnsetE
   );
 }
 
-function stitchEnvelope(plan: EnvelopePlan, outcomes: WorkerOutcome<OnsetEnvelope>[]): OnsetEnvelope | null {
+export function stitchEnvelope(plan: EnvelopePlan, outcomes: WorkerOutcome<OnsetEnvelope>[]): OnsetEnvelope | null {
   const values = new Float32Array(plan.totalFrames);
   const level = new Float32Array(plan.totalFrames);
   for (let index = 0; index < plan.chunks.length; index += 1) {
@@ -188,6 +199,44 @@ async function runParallelEnvelope(input: ParallelEnvelopeInput): Promise<OnsetE
   const stitched = stitchEnvelope(plan, outcomes);
   if (stitched) return stitched;
   return runMainThreadEnvelope(samples, sampleRate, duration, options);
+}
+
+export async function analyzeTempoOffloaded(
+  source: TempoSource,
+  callbacks: TempoAnalysisCallbacks,
+  signal?: AbortSignal,
+): Promise<TempoAnalysis | null> {
+  const report = createReporter(callbacks, signal);
+  if (signal?.aborted) return null;
+  try {
+    emitStage(callbacks, "decode");
+    report(0, true);
+    const decoded = await loadAudioSamples(source, report, signal);
+    if (signal?.aborted) return null;
+    if (decoded.kind === "fallback") return analyzeTempoStreaming(source, callbacks, signal);
+    if (decoded.kind === "failed") {
+      report(1, true);
+      return null;
+    }
+    emitStage(callbacks, "analyze");
+    report(0.3);
+    const envelope = await computeOnsetEnvelopeOffloaded(decoded.samples, decoded.sampleRate, decoded.duration, {
+      signal,
+      onProgress: (fraction) => report(0.3 + 0.4 * fraction),
+    });
+    if (!envelope || signal?.aborted) return null;
+    emitStage(callbacks, "track");
+    report(0.72);
+    const analysis = await analyzeEnvelopeOffloaded(envelope, decoded.duration, {
+      signal,
+      onProgress: (fraction) => report(0.72 + 0.28 * fraction),
+    });
+    if (signal?.aborted) return null;
+    report(1, true);
+    return analysis;
+  } catch {
+    return null;
+  }
 }
 
 export async function computeOnsetEnvelopeOffloaded(
