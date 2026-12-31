@@ -1,50 +1,18 @@
 import { analyzeEnvelopeGenerator } from "./tempo-analyze";
 import { onsetEnvelopeGenerator } from "./tempo-envelope";
 import { driveSync } from "./tempo-scheduler";
-import type { OnsetEnvelope, TempoAnalysis } from "./tempo-types";
+import type {
+  DecodeJob,
+  WorkerJobType,
+  WorkerRequest,
+  WorkerRequestOf,
+  WorkerResultMap,
+} from "./tempo-worker-protocol";
 
 interface WorkerScope {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   onmessage: ((event: MessageEvent) => void) | null;
 }
-
-interface DecodeJob {
-  type: "decode";
-  id: number;
-  bytes: ArrayBuffer;
-  offsets: Uint32Array;
-  sizes: Uint32Array;
-  durations: Uint32Array;
-  codec: string;
-  sampleRate: number;
-  channels: number;
-  description: Uint8Array | null;
-  timescale: number;
-  frameSize: number;
-  firstSample: number;
-  origin: number;
-  outStart: number;
-  outEnd: number;
-  ratio: number;
-  integerStep: number;
-}
-
-interface EnvelopeJob {
-  type: "envelope";
-  id: number;
-  samples: Float32Array;
-  sampleRate: number;
-  duration: number;
-}
-
-interface AnalyzeJob {
-  type: "analyze";
-  id: number;
-  envelope: OnsetEnvelope;
-  duration: number;
-}
-
-type WorkerJob = DecodeJob | EnvelopeJob | AnalyzeJob;
 
 interface DecodeState {
   jobId: number;
@@ -82,7 +50,15 @@ function postError(id: number, error: unknown): void {
   scope.postMessage({ type: "error", id, message: error instanceof Error ? error.message : String(error) });
 }
 
-function createDecodeState(job: DecodeJob): DecodeState {
+function postDone<K extends WorkerJobType>(
+  job: { id: number; type: K },
+  result: WorkerResultMap[K],
+  transfer?: Transferable[],
+): void {
+  scope.postMessage({ type: "done", id: job.id, result }, transfer);
+}
+
+function createDecodeState(job: WorkerRequestOf<"decode">): DecodeState {
   const outLen = job.outEnd - job.outStart;
   const state: DecodeState = {
     jobId: job.id,
@@ -311,7 +287,7 @@ function validateDecodeOutput(job: DecodeJob, state: DecodeState): void {
   if (job.ratio > 1 && job.integerStep === 0 && state.outIdx !== state.outLen) throw new Error("resample output incomplete");
 }
 
-async function decodeChunk(job: DecodeJob): Promise<Float32Array> {
+async function decodeChunk(job: WorkerRequestOf<"decode">): Promise<Float32Array> {
   if (typeof AudioDecoder === "undefined") throw new Error("AudioDecoder unavailable");
   const state = createDecodeState(job);
   let rejectFailure: (error: unknown) => void = () => undefined;
@@ -330,10 +306,10 @@ async function decodeChunk(job: DecodeJob): Promise<Float32Array> {
   return state.out;
 }
 
-async function runDecodeJob(job: DecodeJob): Promise<void> {
+async function runDecodeJob(job: WorkerRequestOf<"decode">): Promise<void> {
   try {
     const samples = await decodeChunk(job);
-    scope.postMessage({ type: "done", id: job.id, result: { samples } }, [samples.buffer as ArrayBuffer]);
+    postDone(job, { samples }, [samples.buffer as ArrayBuffer]);
   } catch (error) {
     postError(job.id, error);
   }
@@ -349,14 +325,14 @@ function createThrottledProgress(id: number): (fraction: number) => void {
   };
 }
 
-function runEnvelopeJob(job: EnvelopeJob): void {
+function runEnvelopeJob(job: WorkerRequestOf<"envelope">): void {
   try {
     const envelope = driveSync(
       onsetEnvelopeGenerator(job.samples, job.sampleRate, job.duration, {
         onProgress: createThrottledProgress(job.id),
       }),
     );
-    scope.postMessage({ type: "done", id: job.id, result: envelope }, [
+    postDone(job, envelope, [
       envelope.values.buffer as ArrayBuffer,
       envelope.level.buffer as ArrayBuffer,
     ]);
@@ -365,27 +341,27 @@ function runEnvelopeJob(job: EnvelopeJob): void {
   }
 }
 
-function runAnalyzeJob(job: AnalyzeJob): void {
+function runAnalyzeJob(job: WorkerRequestOf<"analyze">): void {
   try {
     const analysis = driveSync(
       analyzeEnvelopeGenerator(job.envelope, job.duration, {
         onProgress: createThrottledProgress(job.id),
       }),
     );
-    scope.postMessage({ type: "done", id: job.id, result: analysis as TempoAnalysis | null });
+    postDone(job, analysis);
   } catch (error) {
     postError(job.id, error);
   }
 }
 
-function dispatch(message: WorkerJob): void {
+function dispatch(message: WorkerRequest): void {
   if (message.type === "decode") void runDecodeJob(message);
   else if (message.type === "envelope") runEnvelopeJob(message);
   else runAnalyzeJob(message);
 }
 
 scope.onmessage = (event: MessageEvent) => {
-  const message = event.data as WorkerJob | null;
+  const message = event.data as WorkerRequest | null;
   if (!message || typeof message !== "object") return;
   dispatch(message);
 };

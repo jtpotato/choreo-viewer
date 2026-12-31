@@ -4,23 +4,14 @@ import { demuxMp4Audio, type Mp4AudioTrack } from "./tempo-mp4";
 import { yieldToMain } from "./tempo-scheduler";
 import type { DecodeResult, TempoSource } from "./tempo-types";
 import { isAborted, nowMs } from "./tempo-util";
-import { maxWorkerCount, runWorkerJob, workersSupported, type WorkerJob } from "./tempo-worker-client";
+import { maxWorkerCount, runWorkerJob, workersSupported } from "./tempo-worker-client";
+import type { DecodeChunkPlan, DecodeJob } from "./tempo-worker-protocol";
 
 type OfflineAudioContextCtor = new (
   channels: number,
   length: number,
   sampleRate: number,
 ) => OfflineAudioContext;
-
-interface DecodeChunkPlan {
-  bytes: ArrayBuffer;
-  offsets: Uint32Array;
-  sizes: Uint32Array;
-  durations: Uint32Array;
-  firstSample: number;
-  outStart: number;
-  outEnd: number;
-}
 
 interface DecodePlan {
   targetRate: number;
@@ -341,7 +332,7 @@ interface DecodeProgressState {
   report: ProgressReporter;
 }
 
-function decodeJobMessage(plan: DecodePlan, track: Mp4AudioTrack, job: DecodeChunkPlan): WorkerJob {
+function decodeJobMessage(plan: DecodePlan, track: Mp4AudioTrack, job: DecodeChunkPlan): DecodeJob {
   return {
     type: "decode",
     bytes: job.bytes,
@@ -379,7 +370,7 @@ interface DecodeJobInput {
 }
 
 async function runDecodeJob(input: DecodeJobInput): Promise<{ samples: Float32Array } | null> {
-  const outcome = await runWorkerJob<{ samples: Float32Array }>(decodeJobMessage(input.plan, input.track, input.job), {
+  const outcome = await runWorkerJob(decodeJobMessage(input.plan, input.track, input.job), {
     transfer: [input.job.bytes],
     onProgress: (fraction) => reportDecodeProgress(input.state, input.index, fraction),
     signal: input.signal,

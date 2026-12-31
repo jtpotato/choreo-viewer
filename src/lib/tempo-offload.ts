@@ -123,7 +123,7 @@ interface EnvelopeChunkRun {
 
 function runEnvelopeChunk(input: EnvelopeChunkRun): Promise<WorkerOutcome<OnsetEnvelope>> {
   const slice = input.samples.slice(input.chunk.sampleStart, input.chunk.sampleEnd);
-  return runWorkerJob<OnsetEnvelope>(
+  return runWorkerJob(
     { type: "envelope", samples: slice, sampleRate: input.sampleRate, duration: input.chunk.sliceDuration },
     {
       transfer: [slice.buffer as ArrayBuffer],
@@ -214,7 +214,7 @@ export async function analyzeEnvelopeOffloaded(
   if (workersSupported()) {
     const values = envelope.values.slice();
     const level = envelope.level.slice();
-    const outcome = await runWorkerJob<TempoAnalysis | null>(
+    const outcome = await runWorkerJob(
       {
         type: "analyze",
         envelope: { values, level, frameRate: envelope.frameRate, duration: envelope.duration },
