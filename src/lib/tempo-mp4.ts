@@ -45,7 +45,7 @@ interface SampleTables {
 const ASC_RATES = [
   96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
 ];
-const ASC_CHANNELS = [0, 1, 2, 3, 4, 5, 6, 8];
+const ASC_CHANNELS: Array<number | null> = [null, 1, 2, 3, 4, 5, 6, 8];
 
 function readFourcc(view: DataView, offset: number): string {
   return String.fromCharCode(
@@ -222,15 +222,17 @@ function parseStsc(view: DataView, box: Box): StscEntry[] | null {
   return entries;
 }
 
-function parseStsz(view: DataView, box: Box): { sampleCount: number; sizes: Uint32Array } | null {
+function parseStsz(view: DataView, box: Box, byteLength: number): { sampleCount: number; sizes: Uint32Array } | null {
   const uniformSize = view.getUint32(box.dataStart + 4);
   const sampleCount = view.getUint32(box.dataStart + 8);
-  const sizes = new Uint32Array(sampleCount);
   if (uniformSize > 0) {
-    sizes.fill(uniformSize);
-    return { sampleCount, sizes };
+    if (sampleCount * uniformSize > byteLength) return null;
+    const uniform = new Uint32Array(sampleCount);
+    uniform.fill(uniformSize);
+    return { sampleCount, sizes: uniform };
   }
   if (box.dataStart + 12 + sampleCount * 4 > box.end) return null;
+  const sizes = new Uint32Array(sampleCount);
   let offset = box.dataStart + 12;
   for (let index = 0; index < sampleCount; index += 1) {
     sizes[index] = view.getUint32(offset);
@@ -290,7 +292,7 @@ function readSampleTables(view: DataView, buffer: ArrayBuffer, stbl: Box): Sampl
   const stszBox = findBox(view, stbl.dataStart, stbl.end, "stsz");
   if (!stts || !stscBox || !stszBox) return null;
   const stsc = parseStsc(view, stscBox);
-  const sizeInfo = parseStsz(view, stszBox);
+  const sizeInfo = parseStsz(view, stszBox, buffer.byteLength);
   const chunkOffsets = parseChunkOffsets(view, stbl.dataStart, stbl.end);
   if (!stsc || !sizeInfo || !chunkOffsets || sizeInfo.sampleCount <= 0) return null;
   const durations = parseStts(view, stts, sizeInfo.sampleCount);
