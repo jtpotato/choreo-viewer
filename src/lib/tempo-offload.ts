@@ -1,12 +1,17 @@
-import { createReporter, emitStage } from "./tempo-callbacks";
 import { analyzeEnvelopeGenerator } from "./tempo-analyze";
-import { loadAudioSamples } from "./tempo-decode";
-import { envelopeGeometry, onsetEnvelopeGenerator, type EnvelopeGeometry } from "./tempo-envelope";
+import {
+  envelopeDuration,
+  envelopeFrameCount,
+  envelopeGeometry,
+  onsetEnvelopeGenerator,
+  type EnvelopeGeometry,
+} from "./tempo-envelope";
 import { driveAsync } from "./tempo-scheduler";
-import { analyzeTempoStreaming } from "./tempo-streaming";
-import type { OnsetEnvelope, TempoAnalysis, TempoAnalysisCallbacks, TempoSource } from "./tempo-types";
+import type { OnsetEnvelope, TempoAnalysis } from "./tempo-types";
 import { isAborted } from "./tempo-util";
 import { maxWorkerCount, runWorkerJob, workersSupported, type WorkerOutcome } from "./tempo-worker-client";
+
+const MIN_OFFLOAD_FRAMES = 512;
 
 export interface OffloadOptions {
   onProgress?: (fraction: number) => void;
@@ -56,7 +61,6 @@ function remapProgress(state: ProgressState): ((fraction: number) => void) | und
 
 interface EnvelopeChunkInput {
   index: number;
-  workerCount: number;
   f0: number;
   f1: number;
   totalFrames: number;
@@ -65,12 +69,11 @@ interface EnvelopeChunkInput {
 }
 
 function buildEnvelopeChunk(input: EnvelopeChunkInput): EnvelopePlanChunk {
-  const { index, workerCount, f0, f1, totalFrames, geometry, sampleLength } = input;
+  const { index, f0, f1, totalFrames, geometry, sampleLength } = input;
   const offset = index === 0 ? 0 : Math.max(0, f0 - geometry.padLeft);
   const localCoreStart = f0 - offset;
   const coreLen = f1 - f0;
-  const last = index === workerCount - 1;
-  const localTotalFrames = last ? totalFrames - offset : localCoreStart + coreLen + geometry.halfWindow + 1;
+  const localTotalFrames = Math.min(localCoreStart + coreLen + geometry.halfWindow + 1, totalFrames - offset);
   const sampleStart = Math.min(offset * geometry.hop, sampleLength);
   const neededEnd = sampleStart + (localTotalFrames - 1) * geometry.hop + geometry.halfSize;
   const sampleEnd = Math.min(sampleLength, neededEnd);
@@ -85,14 +88,14 @@ export function buildEnvelopePlan(
   workerCount: number,
 ): EnvelopePlan {
   const geometry = envelopeGeometry(sampleRate);
-  const totalDuration = duration && duration > 0 ? duration : samples.length / sampleRate;
-  const totalFrames = Math.max(1, Math.ceil(totalDuration * geometry.frameRate) + 1);
+  const totalDuration = envelopeDuration(samples.length, sampleRate, duration);
+  const totalFrames = envelopeFrameCount(totalDuration, geometry.frameRate);
   const chunks: EnvelopePlanChunk[] = [];
   for (let index = 0; index < workerCount; index += 1) {
     const f0 = Math.floor((totalFrames * index) / workerCount);
     const f1 = Math.floor((totalFrames * (index + 1)) / workerCount);
     if (f1 <= f0) continue;
-    chunks.push(buildEnvelopeChunk({ index, workerCount, f0, f1, totalFrames, geometry, sampleLength: samples.length }));
+    chunks.push(buildEnvelopeChunk({ index, f0, f1, totalFrames, geometry, sampleLength: samples.length }));
   }
   return { frameRate: geometry.frameRate, totalDuration, totalFrames, chunks };
 }
@@ -136,6 +139,7 @@ function runEnvelopeChunk(input: EnvelopeChunkRun): Promise<WorkerOutcome<OnsetE
 }
 
 export function stitchEnvelope(plan: EnvelopePlan, outcomes: WorkerOutcome<OnsetEnvelope>[]): OnsetEnvelope | null {
+  if (!plan.chunks.length) return null;
   const values = new Float32Array(plan.totalFrames);
   const level = new Float32Array(plan.totalFrames);
   for (let index = 0; index < plan.chunks.length; index += 1) {
@@ -199,44 +203,6 @@ async function runParallelEnvelope(input: ParallelEnvelopeInput): Promise<OnsetE
   return runMainThreadEnvelope({ samples, sampleRate, duration, state, signal: options.signal });
 }
 
-export async function analyzeTempoOffloaded(
-  source: TempoSource,
-  callbacks: TempoAnalysisCallbacks,
-  signal?: AbortSignal,
-): Promise<TempoAnalysis | null> {
-  const report = createReporter(callbacks, signal);
-  if (signal?.aborted) return null;
-  try {
-    emitStage(callbacks, "decode");
-    report(0, true);
-    const decoded = await loadAudioSamples(source, report, signal);
-    if (signal?.aborted) return null;
-    if (decoded.kind === "fallback") return analyzeTempoStreaming(source, callbacks, signal);
-    if (decoded.kind === "failed") {
-      report(1, true);
-      return null;
-    }
-    emitStage(callbacks, "analyze");
-    report(0.3);
-    const envelope = await computeOnsetEnvelopeOffloaded(decoded.samples, decoded.sampleRate, decoded.duration, {
-      signal,
-      onProgress: (fraction) => report(0.3 + 0.4 * fraction),
-    });
-    if (!envelope || signal?.aborted) return null;
-    emitStage(callbacks, "track");
-    report(0.72);
-    const analysis = await analyzeEnvelopeOffloaded(envelope, decoded.duration, {
-      signal,
-      onProgress: (fraction) => report(0.72 + 0.28 * fraction),
-    });
-    if (signal?.aborted) return null;
-    report(1, true);
-    return analysis;
-  } catch {
-    return null;
-  }
-}
-
 export async function computeOnsetEnvelopeOffloaded(
   samples: Float32Array,
   sampleRate: number,
@@ -244,9 +210,9 @@ export async function computeOnsetEnvelopeOffloaded(
   options: OffloadOptions = {},
 ): Promise<OnsetEnvelope | null> {
   if (isAborted(options.signal)) return null;
-  const totalDuration = duration && duration > 0 ? duration : samples.length / sampleRate;
   const geometry = envelopeGeometry(sampleRate);
-  const totalFrames = Math.max(1, Math.ceil(totalDuration * geometry.frameRate) + 1);
+  const totalDuration = envelopeDuration(samples.length, sampleRate, duration);
+  const totalFrames = envelopeFrameCount(totalDuration, geometry.frameRate);
   const workerCount = workersSupported() ? chooseEnvelopeWorkers(totalFrames, sampleRate) : 0;
   if (workerCount < 2) {
     const state: ProgressState = { last: 0, onProgress: options.onProgress };
@@ -262,7 +228,7 @@ export async function analyzeEnvelopeOffloaded(
 ): Promise<TempoAnalysis | null> {
   if (isAborted(options.signal)) return null;
   const state: ProgressState = { last: 0, onProgress: options.onProgress };
-  if (workersSupported()) {
+  if (workersSupported() && envelope.values.length >= MIN_OFFLOAD_FRAMES) {
     const values = envelope.values.slice();
     const level = envelope.level.slice();
     const outcome = await runWorkerJob(

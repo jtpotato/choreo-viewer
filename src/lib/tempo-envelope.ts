@@ -49,7 +49,7 @@ export interface EnvelopeGeometry {
   padLeft: number;
 }
 
-export function frameSizeForRate(sampleRate: number): number {
+function frameSizeForRate(sampleRate: number): number {
   const target = sampleRate / 55;
   let size = 32;
   while (size < target) size <<= 1;
@@ -66,9 +66,16 @@ export function envelopeGeometry(sampleRate: number): EnvelopeGeometry {
   return { frameSize, hop, frameRate, halfWindow, halfSize, padLeft: halfWindow + minExactFrame + 4 };
 }
 
-function centerFlux(flux: Float32Array, frameRate: number): Float32Array {
+export function envelopeDuration(samplesLength: number, sampleRate: number, duration: number | undefined): number {
+  return duration && duration > 0 ? duration : samplesLength / sampleRate;
+}
+
+export function envelopeFrameCount(duration: number, frameRate: number): number {
+  return Math.max(1, Math.ceil(duration * frameRate) + 1);
+}
+
+function centerFlux(flux: Float32Array, halfWindow: number): Float32Array {
   const totalFrames = flux.length;
-  const halfWindow = Math.max(1, Math.round(frameRate * 0.25));
   const centered = new Float32Array(totalFrames);
   let low = 0;
   let high = Math.min(totalFrames, halfWindow + 1);
@@ -222,12 +229,12 @@ interface EnvelopeRequest {
 
 function* envelopeGeneratorFor(request: EnvelopeRequest): Generator<void, OnsetEnvelope, void> {
   const { samples, sampleRate, duration, onProgress } = request;
-  const length = samples.length;
-  const totalDuration = duration && duration > 0 ? duration : length / sampleRate;
-  const frameSize = request.frameSize ?? frameSizeForRate(sampleRate);
-  const hop = Math.max(1, Math.round(sampleRate / ENVELOPE_RATE));
-  const frameRate = sampleRate / hop;
-  const totalFrames = Math.max(1, Math.ceil(totalDuration * frameRate) + 1);
+  const totalDuration = envelopeDuration(samples.length, sampleRate, duration);
+  const geometry = envelopeGeometry(sampleRate);
+  const frameSize = request.frameSize ?? geometry.frameSize;
+  const hop = geometry.hop;
+  const frameRate = geometry.frameRate;
+  const totalFrames = envelopeFrameCount(totalDuration, frameRate);
   const flux = new Float32Array(totalFrames);
   const level = new Float32Array(totalFrames);
   const input: ChunkInput = {
@@ -243,7 +250,7 @@ function* envelopeGeneratorFor(request: EnvelopeRequest): Generator<void, OnsetE
   const slot = request.kernel ? request.kernel.acquire(sampleRate, frameSize, hop) : null;
   if (slot) yield* wasmChunkGenerator(input, slot);
   else yield* fallbackChunkGenerator(input);
-  const values = centerFlux(flux, frameRate);
+  const values = centerFlux(flux, geometry.halfWindow);
   onProgress?.(1);
   return { values, level, frameRate, duration: totalDuration };
 }
