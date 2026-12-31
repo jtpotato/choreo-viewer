@@ -107,10 +107,16 @@ function addExportedClassMembers(nodes, declaration) {
   }
 }
 
+function isDefaultApiDeclaration(declaration) {
+  return Boolean(declaration) && (declaration.type === "FunctionDeclaration" || declaration.type === "ClassDeclaration");
+}
+
 function collectPublicApiNodes(program) {
   const nodes = [];
   for (const statement of program.body) {
-    if (statement.type !== "ExportNamedDeclaration") continue;
+    if (statement.type === "ExportDefaultDeclaration") {
+      if (!isDefaultApiDeclaration(statement.declaration)) continue;
+    } else if (statement.type !== "ExportNamedDeclaration") continue;
     nodes.push(statement);
     const declaration = statement.declaration;
     if (!declaration) continue;

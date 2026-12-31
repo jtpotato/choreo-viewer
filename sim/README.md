@@ -14,7 +14,7 @@ bun run sim -- --seed=7          # override scenario seeds with a single seed
 bun run sim -- --json            # print the report JSON to stdout
 bun run sim -- --build           # force `bun run build` first
 bun run sim -- --concurrency=4   # worker processes (default: min(availableParallelism, tasks))
-bun run sim:media                # generate/refresh sim/.media/ clips only
+bun run sim:media                # generate missing sim/.media/ clips only
 ```
 
 Each run prints one `PASS`/`FAIL` line per scenario/viewport/seed, writes `sim/.out/report.json`, saves screenshots under `sim/.out/<scenario>/`, and exits non-zero when any scenario fails.
