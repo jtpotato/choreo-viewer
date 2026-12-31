@@ -111,15 +111,39 @@ function decodeBase64(text: string): Uint8Array<ArrayBuffer> | null {
   }
 }
 
+const REQUIRED_EXPORTS = [
+  "alloc_slot",
+  "release_slot",
+  "input_ptr",
+  "flux_ptr",
+  "level_ptr",
+  "window_ptr",
+  "cos_ptr",
+  "sin_ptr",
+  "weights_ptr",
+  "scale_ptr",
+  "input_capacity",
+  "init_slot",
+  "process_chunk",
+] as const;
+
+export function isEnvelopeKernelExports(value: unknown): value is EnvelopeKernelExports {
+  if (typeof value !== "object" || value === null) return false;
+  const exports = value as Record<string, unknown>;
+  if (!(exports.memory instanceof WebAssembly.Memory)) return false;
+  for (const name of REQUIRED_EXPORTS) {
+    if (typeof exports[name] !== "function") return false;
+  }
+  return true;
+}
+
 export function loadEnvelopeKernelExports(): EnvelopeKernelExports | null {
   const bytes = decodeBase64(ENVELOPE_KERNEL_BASE64);
   if (!bytes) return null;
   try {
     const module = new WebAssembly.Module(bytes);
     const instance = new WebAssembly.Instance(module, {});
-    const exports = instance.exports as unknown as EnvelopeKernelExports;
-    if (typeof exports.alloc_slot !== "function" || !(exports.memory instanceof WebAssembly.Memory)) return null;
-    return exports;
+    return isEnvelopeKernelExports(instance.exports) ? instance.exports : null;
   } catch {
     return null;
   }
@@ -155,7 +179,13 @@ function isValidFrameSize(frameSize: number): boolean {
 }
 
 function validRateAndHop(sampleRate: number, hop: number): boolean {
-  return Number.isFinite(sampleRate) && sampleRate > 0 && Number.isInteger(hop) && hop > 0;
+  return (
+    Number.isFinite(sampleRate) &&
+    sampleRate > 0 &&
+    Number.isInteger(hop) &&
+    hop > 0 &&
+    hop <= 0x7fffffff
+  );
 }
 
 function validTables(tables: EnvelopeTables, frameSize: number): boolean {

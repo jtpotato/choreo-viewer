@@ -42,7 +42,6 @@ const PARAM_FRAME_SIZE: usize = 0;
 const PARAM_HOP: usize = 1;
 const PARAM_MAX_BIN: usize = 2;
 const PARAM_M: usize = 3;
-const PARAM_LEVELS: usize = 4;
 const PARAM_CHUNK_FRAMES: usize = 5;
 const PARAM_SCALE: usize = 6;
 const PARAM_READY: usize = 7;
@@ -71,17 +70,17 @@ fn slot_index(slot: i32) -> Option<usize> {
     Some(index)
 }
 
-fn slot_mut(slot: i32) -> Option<&'static mut Slot> {
+fn slot_raw(slot: i32) -> Option<*mut Slot> {
     let index = slot_index(slot)?;
     if USED.load(Ordering::Relaxed) & (1u32 << index) == 0 {
         return None;
     }
-    let arena = unsafe { &mut *ARENA.0.get() };
-    arena.get_mut(index)
+    Some(unsafe { ARENA.0.get().cast::<Slot>().add(index) })
 }
 
-fn base_ptr(slot: &mut Slot) -> *mut u8 {
-    slot.0.as_mut_ptr()
+fn slot_base(slot: i32) -> Option<*mut u8> {
+    let raw = slot_raw(slot)?;
+    Some(unsafe { ptr::addr_of_mut!((*raw).0) as *mut u8 })
 }
 
 fn offset_ptr<T>(base: *mut u8, offset: usize) -> *mut T {
@@ -89,8 +88,8 @@ fn offset_ptr<T>(base: *mut u8, offset: usize) -> *mut T {
 }
 
 fn slot_f32_ptr(slot: i32, offset: usize) -> *mut f32 {
-    match slot_mut(slot) {
-        Some(slot_ref) => offset_ptr::<f32>(base_ptr(slot_ref), offset),
+    match slot_base(slot) {
+        Some(base) => offset_ptr::<f32>(base, offset),
         None => ptr::null_mut(),
     }
 }
@@ -137,8 +136,8 @@ pub extern "C" fn release_slot(slot: i32) -> i32 {
     if USED.load(Ordering::Relaxed) & bit == 0 {
         return -1;
     }
-    if let Some(slot_ref) = slot_mut(slot) {
-        let params = offset_ptr::<i32>(base_ptr(slot_ref), OFF_PARAMS);
+    if let Some(base) = slot_base(slot) {
+        let params = offset_ptr::<i32>(base, OFF_PARAMS);
         unsafe { *params.add(PARAM_READY) = 0; }
     }
     USED.fetch_and(!bit, Ordering::Relaxed);
@@ -192,7 +191,7 @@ pub extern "C" fn input_capacity() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn init_slot(slot: i32, frame_size: i32, hop: i32, max_bin: i32) -> i32 {
-    let Some(slot_ref) = slot_mut(slot) else {
+    let Some(base) = slot_base(slot) else {
         return -1;
     };
     let Some(frame_size) = valid_frame_size(frame_size) else {
@@ -207,7 +206,6 @@ pub extern "C" fn init_slot(slot: i32, frame_size: i32, hop: i32, max_bin: i32) 
         return -1;
     }
     let max_bin = max_bin as usize;
-    let base = base_ptr(slot_ref);
     let params = offset_ptr::<i32>(base, OFF_PARAMS);
     let scale = unsafe { *(offset_ptr::<f32>(base, OFF_PARAMS + PARAM_SCALE * 4) as *const f32) };
     if !scale.is_finite() || scale <= 0.0 {
@@ -223,7 +221,6 @@ pub extern "C" fn init_slot(slot: i32, frame_size: i32, hop: i32, max_bin: i32) 
         *params.add(PARAM_HOP) = hop as i32;
         *params.add(PARAM_MAX_BIN) = max_bin as i32;
         *params.add(PARAM_M) = m as i32;
-        *params.add(PARAM_LEVELS) = levels as i32;
         *params.add(PARAM_CHUNK_FRAMES) = chunk_frames as i32;
     }
     let rev = offset_ptr::<u16>(base, OFF_REV);
@@ -517,12 +514,40 @@ unsafe fn flux_group(plan: &Plan, j0: usize, scale: f32) {
     *plan.out_flux.add(j0 + 3) = f32x4_extract_lane::<3>(acc);
 }
 
+fn params_valid(
+    frame_size: usize,
+    hop: usize,
+    max_bin: usize,
+    m: usize,
+    chunk_frames: usize,
+    scale: f32,
+) -> bool {
+    if valid_frame_size(frame_size as i32) != Some(frame_size) {
+        return false;
+    }
+    if hop == 0 || max_bin < 1 || max_bin >= m || m != frame_size >> 1 {
+        return false;
+    }
+    if chunk_frames < 4 || chunk_frames > CHUNK_FRAME_CAP || chunk_frames % 4 != 0 {
+        return false;
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    match (chunk_frames - 1)
+        .checked_mul(hop)
+        .and_then(|value| value.checked_add(frame_size))
+    {
+        Some(needed) => needed <= INPUT_CAP,
+        None => false,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn process_chunk(slot: i32) -> i32 {
-    let Some(slot_ref) = slot_mut(slot) else {
+    let Some(base) = slot_base(slot) else {
         return -1;
     };
-    let base = base_ptr(slot_ref);
     let params = offset_ptr::<i32>(base, OFF_PARAMS);
     if unsafe { *params.add(PARAM_READY) } != READY_MAGIC {
         return -1;
@@ -533,6 +558,9 @@ pub extern "C" fn process_chunk(slot: i32) -> i32 {
     let m = unsafe { *params.add(PARAM_M) } as usize;
     let chunk_frames = unsafe { *params.add(PARAM_CHUNK_FRAMES) } as usize;
     let scale = unsafe { *(params.add(PARAM_SCALE) as *const f32) };
+    if !params_valid(frame_size, hop, max_bin, m, chunk_frames, scale) {
+        return -1;
+    }
     debug_assert!(frame_size >= MIN_FRAME && frame_size <= MAX_FRAME && frame_size.is_power_of_two());
     debug_assert!(hop > 0);
     debug_assert!(max_bin >= 1 && max_bin < m);

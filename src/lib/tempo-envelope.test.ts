@@ -99,6 +99,10 @@ function assertArrayClose(actual: Float32Array, expected: Float32Array, atol: nu
   for (let index = 0; index < actual.length; index += 1) {
     const a = actual[index] ?? 0;
     const b = expected[index] ?? 0;
+    if (!Number.isFinite(a) || !Number.isFinite(b)) {
+      worst = Infinity;
+      break;
+    }
     const excess = Math.abs(a - b) - (atol + rtol * Math.max(Math.abs(a), Math.abs(b)));
     if (excess > worst) worst = excess;
   }
@@ -277,9 +281,11 @@ describe("onset envelope invariants", () => {
         for (let frame = 0; frame < frames; frame += 1) {
           const expectedFlux = naiveFluxFrame(input, frame * hop, context);
           const actualFlux = result.flux[frame] ?? 0;
-          worstFlux = Math.max(worstFlux, Math.abs(actualFlux - expectedFlux) / Math.max(1, Math.abs(expectedFlux)));
+          const fluxError = Math.abs(actualFlux - expectedFlux) / Math.max(1, Math.abs(expectedFlux));
+          worstFlux = Number.isFinite(fluxError) ? Math.max(worstFlux, fluxError) : Infinity;
           const expectedLevel = rawLevelAt(input, frame * hop, frameSize);
-          worstLevel = Math.max(worstLevel, Math.abs((result.level[frame] ?? 0) - expectedLevel));
+          const levelError = Math.abs((result.level[frame] ?? 0) - expectedLevel);
+          worstLevel = Number.isFinite(levelError) ? Math.max(worstLevel, levelError) : Infinity;
         }
         expect(worstFlux).toBeLessThanOrEqual(NAIVE_FLUX_RTOL);
         expect(worstLevel).toBeLessThanOrEqual(LEVEL_ATOL);

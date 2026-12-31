@@ -1,4 +1,5 @@
 import { spawnSync } from "bun";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -32,6 +33,18 @@ function encodeLeb128(value: number): number[] {
     bytes.push(byte);
   } while (remaining !== 0);
   return bytes;
+}
+
+export function wasmSectionIds(bytes: Uint8Array): number[] {
+  const ids: number[] = [];
+  let offset = 8;
+  while (offset < bytes.length) {
+    const id = bytes[offset] ?? 0;
+    const size = readLeb128(bytes, offset + 1);
+    ids.push(id);
+    offset = size.next + size.value;
+  }
+  return ids;
 }
 
 function stripCustomSections(bytes: Uint8Array): Uint8Array {
@@ -77,12 +90,23 @@ function rustcArgs(wasmPath: string): string[] {
   ];
 }
 
+function runRustc(wasmPath: string): void {
+  let result: ReturnType<typeof spawnSync>;
+  try {
+    result = spawnSync(["rustc", ...rustcArgs(wasmPath)], { stdout: "inherit", stderr: "inherit" });
+  } catch (error) {
+    throw new Error("rustc could not be started; install Rust with the wasm32-unknown-unknown target", {
+      cause: error,
+    });
+  }
+  if (result.exitCode !== 0) throw new Error("rustc failed; is the wasm32-unknown-unknown target installed?");
+}
+
 export function buildEnvelopeKernelWasm(): Uint8Array {
   const scratch = mkdtempSync(path.join(tmpdir(), "envelope-kernel-"));
   const wasmPath = path.join(scratch, "envelope-kernel.wasm");
   try {
-    const result = spawnSync(["rustc", ...rustcArgs(wasmPath)], { stdout: "inherit", stderr: "inherit" });
-    if (result.exitCode !== 0) throw new Error("rustc failed; is the wasm32-unknown-unknown target installed?");
+    runRustc(wasmPath);
     return stripCustomSections(readFileSync(wasmPath));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -90,11 +114,12 @@ export function buildEnvelopeKernelWasm(): Uint8Array {
 }
 
 export function renderEnvelopeKernelBinary(bytes: Uint8Array): string {
+  const hash = createHash("sha256").update(readFileSync(sourcePath)).digest("hex");
   const base64 = Buffer.from(bytes).toString("base64");
   const chunks: string[] = [];
   for (let index = 0; index < base64.length; index += 100) chunks.push(base64.slice(index, index + 100));
   const body = chunks.map((chunk) => `  "${chunk}"`).join(" +\n");
-  return `${generatedNotice}\nexport const ENVELOPE_KERNEL_BASE64 =\n${body};\n`;
+  return `${generatedNotice}\nexport const ENVELOPE_KERNEL_SOURCE_SHA256 = "${hash}";\nexport const ENVELOPE_KERNEL_BASE64 =\n${body};\n`;
 }
 
 if (import.meta.main) {
