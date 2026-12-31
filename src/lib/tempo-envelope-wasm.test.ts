@@ -2,11 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import {
-  buildEnvelopeKernelWasm,
-  renderEnvelopeKernelBinary,
-  wasmSectionIds,
-} from "../../scripts/build-envelope-wasm";
+import { wasmSectionIds } from "../../scripts/build-envelope-wasm";
 import { ENVELOPE_KERNEL_BASE64, ENVELOPE_KERNEL_SOURCE_SHA256 } from "./tempo-envelope-wasm-binary";
 import {
   createEnvelopeKernel,
@@ -18,11 +14,6 @@ const binaryPath = path.join(import.meta.dir, "tempo-envelope-wasm-binary.ts");
 const sourcePath = path.resolve(import.meta.dir, "..", "..", "scripts", "envelope-kernel.rs");
 
 describe("envelope kernel binary", () => {
-  test("committed binary matches scripts/envelope-kernel.rs", () => {
-    const rendered = renderEnvelopeKernelBinary(buildEnvelopeKernelWasm());
-    expect(readFileSync(binaryPath, "utf8")).toBe(rendered);
-  });
-
   test("committed source hash matches scripts/envelope-kernel.rs", () => {
     const hash = createHash("sha256").update(readFileSync(sourcePath)).digest("hex");
     expect(ENVELOPE_KERNEL_SOURCE_SHA256).toBe(hash);

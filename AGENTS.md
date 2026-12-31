@@ -22,3 +22,4 @@
 ## Verify
 
 - Run `bun lint`, `bun test`, `bunx tsc --noEmit`, `bun run build`, and `bun run sim`.
+- `bun test` needs only Bun. `bun run build:wasm --check` needs Rust with the `wasm32-unknown-unknown` target and is run when `scripts/envelope-kernel.rs` changes; regenerate with `bun run build:wasm`.

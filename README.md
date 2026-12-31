@@ -19,9 +19,10 @@ bun test
 bunx tsc --noEmit
 bun run build
 bun run sim
+bun run build:wasm --check
 ```
 
-`bun lint` uses Bun's built-in linter configured by `bunfig.toml` and the local comment/complexity rules in `lint/plugin.js`. See `lint/README.md` for the rule list and thresholds. `bun test` runs seeded property/invariant simulations for pure logic under `src/lib/*.test.ts`; example-pinning unit tests are avoided. `bun run sim` runs the deterministic browser simulation suite against the static export (see `sim/README.md`). `bun scripts/bench-beat-detection.ts --gate` benchmarks pure tempo analysis and headless-Chrome `analyzeTempo` against the pinned `eb262da` baseline's tempo code, measuring the baseline on first run (about a minute including media encoding; cached under `sim/.out/beat-bench`, about 5s after) and exiting non-zero when accuracy, detection, worker decode, or baseline-relative speed thresholds fail.
+`bun lint` uses Bun's built-in linter configured by `bunfig.toml` and the local comment/complexity rules in `lint/plugin.js`. See `lint/README.md` for the rule list and thresholds. `bun test` runs seeded property/invariant simulations for pure logic under `src/lib/*.test.ts`; example-pinning unit tests are avoided, and it needs only Bun (the committed WASM source hash is checked without invoking Rust). `bun run build:wasm --check` rebuilds `scripts/envelope-kernel.rs` with `rustc` and `wasm32-unknown-unknown` and verifies the committed `src/lib/tempo-envelope-wasm-binary.ts` is byte-identical; run it when the kernel changes, and regenerate with `bun run build:wasm`. `bun run sim` runs the deterministic browser simulation suite against the static export (see `sim/README.md`). `bun scripts/bench-beat-detection.ts --gate` benchmarks pure tempo analysis and headless-Chrome `analyzeTempo` against the pinned `eb262da` baseline's tempo code, measuring the baseline on first run (about a minute including media encoding; cached under `sim/.out/beat-bench`, about 5s after) and exiting non-zero when accuracy, detection, worker decode, or baseline-relative speed thresholds fail.
 
 ## Build and deploy
 
