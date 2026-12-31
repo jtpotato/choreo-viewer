@@ -125,6 +125,13 @@ function* autocorrelateCentered(
   }
 }
 
+function interpolateAt(values: Float32Array, last: number, frame: number): number {
+  if (frame >= last) return values[last]!;
+  const index = frame | 0;
+  const left = values[index]!;
+  return left + (values[index + 1]! - left) * (frame - index);
+}
+
 function fillBeatStats(slice: SignalSlice, periodFrames: number, phaseFrames: number, out: CombStats): void {
   const { values, start, end } = slice;
   const last = end - 1;
@@ -134,12 +141,7 @@ function fillBeatStats(slice: SignalSlice, periodFrames: number, phaseFrames: nu
   let evenSum = 0;
   let oddSum = 0;
   for (let step = firstStep; frame < end; frame += periodFrames, step += 1) {
-    let value = values[last]!;
-    if (frame < last) {
-      const index = frame | 0;
-      const left = values[index]!;
-      value = left + (values[index + 1]! - left) * (frame - index);
-    }
+    const value = interpolateAt(values, last, frame);
     if ((step & 1) === 0) evenSum += value;
     else oddSum += value;
     count += 1;
@@ -166,13 +168,7 @@ function fillHalfStats(slice: SignalSlice, periodFrames: number, phaseFrames: nu
   let sum = 0;
   let count = 0;
   for (; frame < end; frame += periodFrames) {
-    let value = values[last]!;
-    if (frame < last) {
-      const index = frame | 0;
-      const left = values[index]!;
-      value = left + (values[index + 1]! - left) * (frame - index);
-    }
-    sum += value;
+    sum += interpolateAt(values, last, frame);
     count += 1;
   }
   out.halfCount = count;
@@ -184,13 +180,6 @@ function combAtPhase(slice: SignalSlice, periodFrames: number, phaseFrames: numb
   fillBeatStats(slice, periodFrames, phaseFrames, stats);
   if (needHalf) fillHalfStats(slice, periodFrames, phaseFrames, stats);
   return stats;
-}
-
-const FOLD_CAPACITY = 512;
-let foldSums = new Float64Array(FOLD_CAPACITY);
-
-function ensureFoldBuffers(steps: number): void {
-  if (foldSums.length < steps) foldSums = new Float64Array(steps * 2);
 }
 
 function bestPhaseIndex(sums: Float64Array, steps: number, samples: number, startPhase: number): number {
@@ -218,9 +207,7 @@ function bestPhaseForPeriod(
 ): CombStats {
   const steps = Math.max(1, Math.ceil(periodFrames / phaseStep));
   const delta = periodFrames / steps;
-  ensureFoldBuffers(steps);
-  const sums = foldSums;
-  for (let index = 0; index < steps; index += 1) sums[index] = 0;
+  const sums = new Float64Array(steps);
   const { values, start, end } = slice;
   const last = end - 1;
   const firstIndex = Math.ceil(start / delta);
@@ -229,13 +216,7 @@ function bestPhaseForPeriod(
   let phaseIndex = startPhase;
   let samples = 0;
   for (; frame < end; frame += delta) {
-    let value = values[last]!;
-    if (frame < last) {
-      const index = frame | 0;
-      const left = values[index]!;
-      value = left + (values[index + 1]! - left) * (frame - index);
-    }
-    sums[phaseIndex] += value;
+    sums[phaseIndex] += interpolateAt(values, last, frame);
     phaseIndex += 1;
     if (phaseIndex === steps) phaseIndex = 0;
     samples += 1;
