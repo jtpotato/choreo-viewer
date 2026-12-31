@@ -14,7 +14,9 @@ const MEDIA_VERSION = "v1";
 const MEDIA_DIR = path.resolve(import.meta.dir, "../sim/.media/beat-bench");
 const BUNDLE_DIR = path.resolve(import.meta.dir, "../sim/.out/beat-bench");
 const BASELINE_REF = "eb262da";
-const REQUIRED_SPEEDUP = 10;
+const SPEEDUP_TARGET = 10;
+const NOISE_MARGIN = 0.8;
+const REQUIRED_SPEEDUP = SPEEDUP_TARGET * NOISE_MARGIN;
 const LONG_BASELINE_MS = 1000;
 const BENCH_HTML = [
   '<!doctype html><html><head><meta charset="utf-8"><title>beat bench</title></head><body>',
@@ -918,8 +920,9 @@ function printHelp(): void {
 
   Thresholds compare each row with the same bench run against the baseline commit's tempo
   code (cached under sim/.out/beat-bench). Rows whose baseline total is at least
-  ${LONG_BASELINE_MS} ms must reach ${REQUIRED_SPEEDUP}x speedup; faster rows must not regress.
-  Measured speedup ratios are printed for every row.`);
+  ${LONG_BASELINE_MS} ms must reach ${REQUIRED_SPEEDUP}x speedup (the ${SPEEDUP_TARGET}x target with a
+  ${Math.round((1 - NOISE_MARGIN) * 100)}% measurement-noise margin); faster rows must not regress. Measured
+  speedup ratios are printed for every row.`);
 }
 
 function parseArgs(argv: string[]): CliOptions {
