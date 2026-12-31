@@ -1,25 +1,16 @@
-import { createReporter, emitStage } from "../../src/lib/tempo-callbacks";
-import { ENVELOPE_RATE } from "../../src/lib/tempo-constants";
-import { analyzeEnvelopeGenerator } from "../../src/lib/tempo-analyze";
-import { loadAudioSamples } from "../../src/lib/tempo-decode";
-import { onsetEnvelopeGenerator } from "../../src/lib/tempo-envelope";
-import { driveAsync } from "../../src/lib/tempo-scheduler";
-import { analyzeTempoStreaming } from "../../src/lib/tempo-streaming";
-import type { OnsetEnvelope, TempoAnalysis, TempoAnalysisCallbacks, TempoSource } from "../../src/lib/tempo-types";
-import { isAborted } from "../../src/lib/tempo-util";
-import { maxWorkerCount, runWorkerJob, workersSupported, type WorkerOutcome } from "../../src/lib/tempo-worker-client";
+import { createReporter, emitStage } from "./tempo-callbacks";
+import { analyzeEnvelopeGenerator } from "./tempo-analyze";
+import { loadAudioSamples } from "./tempo-decode";
+import { envelopeGeometry, onsetEnvelopeGenerator, type EnvelopeGeometry } from "./tempo-envelope";
+import { driveAsync } from "./tempo-scheduler";
+import { analyzeTempoStreaming } from "./tempo-streaming";
+import type { OnsetEnvelope, TempoAnalysis, TempoAnalysisCallbacks, TempoSource } from "./tempo-types";
+import { isAborted } from "./tempo-util";
+import { maxWorkerCount, runWorkerJob, workersSupported, type WorkerOutcome } from "./tempo-worker-client";
 
 export interface OffloadOptions {
   onProgress?: (fraction: number) => void;
   signal?: AbortSignal | undefined;
-}
-
-export interface EnvelopeGeometry {
-  hop: number;
-  frameRate: number;
-  halfWindow: number;
-  halfSize: number;
-  padLeft: number;
 }
 
 export interface EnvelopePlanChunk {
@@ -61,23 +52,6 @@ function remapProgress(state: ProgressState): ((fraction: number) => void) | und
   if (!state.onProgress) return undefined;
   const base = state.last;
   return (fraction) => emitProgress(state, base + (1 - base) * fraction);
-}
-
-function frameSizeForRate(sampleRate: number): number {
-  const target = sampleRate / 55;
-  let size = 32;
-  while (size < target) size <<= 1;
-  return size;
-}
-
-export function envelopeGeometry(sampleRate: number): EnvelopeGeometry {
-  const frameSize = frameSizeForRate(sampleRate);
-  const hop = Math.max(1, Math.round(sampleRate / ENVELOPE_RATE));
-  const frameRate = sampleRate / hop;
-  const halfWindow = Math.max(1, Math.round(frameRate * 0.25));
-  const halfSize = frameSize >> 1;
-  const minExactFrame = Math.ceil(halfSize / hop) + 1;
-  return { hop, frameRate, halfWindow, halfSize, padLeft: halfWindow + minExactFrame + 4 };
 }
 
 interface EnvelopeChunkInput {

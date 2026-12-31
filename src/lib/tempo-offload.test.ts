@@ -3,13 +3,12 @@ import {
   analyzeEnvelopeOffloaded,
   buildEnvelopePlan,
   computeOnsetEnvelopeOffloaded,
-  envelopeGeometry,
   stitchEnvelope,
   type EnvelopePlan,
-} from "../../scripts/prototype/tempo-offload";
+} from "./tempo-offload";
 import { createRng } from "./property-testing";
 import { analyzeEnvelopeGenerator } from "./tempo-analyze";
-import { onsetEnvelopeGenerator } from "./tempo-envelope";
+import { envelopeGeometry, onsetEnvelopeGenerator } from "./tempo-envelope";
 import { driveSync } from "./tempo-scheduler";
 import type { OnsetEnvelope, TempoAnalysis } from "./tempo-types";
 import type { WorkerOutcome } from "./tempo-worker-client";

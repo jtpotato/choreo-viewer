@@ -40,11 +40,30 @@ interface FallbackContext {
   level: Float32Array;
 }
 
-function frameSizeForRate(sampleRate: number): number {
+export interface EnvelopeGeometry {
+  frameSize: number;
+  hop: number;
+  frameRate: number;
+  halfWindow: number;
+  halfSize: number;
+  padLeft: number;
+}
+
+export function frameSizeForRate(sampleRate: number): number {
   const target = sampleRate / 55;
   let size = 32;
   while (size < target) size <<= 1;
   return size;
+}
+
+export function envelopeGeometry(sampleRate: number): EnvelopeGeometry {
+  const frameSize = frameSizeForRate(sampleRate);
+  const hop = Math.max(1, Math.round(sampleRate / ENVELOPE_RATE));
+  const frameRate = sampleRate / hop;
+  const halfWindow = Math.max(1, Math.round(frameRate * 0.25));
+  const halfSize = frameSize >> 1;
+  const minExactFrame = Math.ceil(halfSize / hop) + 1;
+  return { frameSize, hop, frameRate, halfWindow, halfSize, padLeft: halfWindow + minExactFrame + 4 };
 }
 
 function centerFlux(flux: Float32Array, frameRate: number): Float32Array {
