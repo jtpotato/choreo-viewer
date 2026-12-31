@@ -40,13 +40,6 @@ const STATIC_PATHS = [
   "/choreo-viewer/icons/apple-touch-icon.png",
 ];
 
-/**
- * Bug replay (fixed in 7e6cb9e, 64619b4, 46f1d86): Vercel served the static export at the
- * root without rewrites or framework:null, so every /choreo-viewer/_next asset 404'd.
- * The harness server emulates the vercel.json rewrites; this scenario validates the
- * vercel.json rewrite contract itself and then fetches the root routes, every HTML-
- * referenced JS/CSS asset, manifest, icons and an unknown path through the server.
- */
 export default defineScenario({
   name: "replay-prefix-routing",
   tags: ["replay", "routing"],

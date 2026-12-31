@@ -7,7 +7,6 @@ import { analyzeTempoStreaming } from "./tempo-streaming";
 import type { TempoAnalysis, TempoAnalysisCallbacks, TempoSource } from "./tempo-types";
 
 export { TARGET_SAMPLE_RATE } from "./tempo-constants";
-export { createFft } from "./tempo-fft";
 export {
   computeOnsetEnvelope,
   computeOnsetEnvelopeChunked,

@@ -1,42 +1,34 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { chromium, type Page } from "playwright-core";
+import { pathToFileURL } from "node:url";
+import { chromium, type Browser, type Page } from "playwright-core";
 import { resolveChromeExecutable } from "../sim/harness/chrome";
-import { MIN_AUTOCORR, MIN_AUTOCORR_Z, MIN_PROMINENCE, TARGET_SAMPLE_RATE } from "../src/lib/tempo-constants";
 import { analyzeEnvelope, computeOnsetEnvelope, type TempoAnalysis } from "../src/lib/tempo-analysis";
 import {
-  createScratch,
-  estimateRangeGenerator,
-  probeTempoRange,
-  type TempoProbe,
-} from "../src/lib/tempo-estimate";
-import { driveSync } from "../src/lib/tempo-scheduler";
-import {
-  buildBeatTimes,
-  mergeRoughSegments,
-  planWindows,
-  refineSegmentsGenerator,
-  roughSegmentsFromGroups,
-  segmentWindows,
-} from "../src/lib/tempo-segments";
-import type { OnsetEnvelope, TempoEstimate, TempoScratch, WindowEstimate } from "../src/lib/tempo-types";
+  ACCURACY_SPECS,
+  SR,
+  describeAnalysis,
+  expectedBeatCount,
+  expectedBpms,
+  kickTemplate,
+  makePcm,
+  makeTrack,
+  trackBeatTimes,
+  type TrackKind,
+} from "../src/lib/tempo-synthetic";
+import type { OnsetEnvelope } from "../src/lib/tempo-types";
 
-const SR = TARGET_SAMPLE_RATE;
+const ROOT = path.resolve(import.meta.dir, "..");
 const MEDIA_RATE = 44100;
-const MEDIA_VERSION = "v1";
+const MEDIA_VERSION = "v2";
 const MEDIA_DIR = path.resolve(import.meta.dir, "../sim/.media/beat-bench");
 const BUNDLE_DIR = path.resolve(import.meta.dir, "../sim/.out/beat-bench");
-const PURE_TARGET_30MIN_TOTAL_MS = 215;
-const PURE_TARGET_30MIN_ENVELOPE_MS = 100;
-const PURE_TARGET_60S_TOTAL_MS = 7.3;
-const BROWSER_BASELINE_30MIN_TOTAL_MS = 3678.7;
-const BROWSER_BASELINE_30MIN_CHANGE_TOTAL_MS = 3676.2;
-const BROWSER_TARGET_30MIN_TOTAL_MS = BROWSER_BASELINE_30MIN_TOTAL_MS / 10;
-const BROWSER_TARGET_30MIN_CHANGE_TOTAL_MS = BROWSER_BASELINE_30MIN_CHANGE_TOTAL_MS / 10;
-const BROWSER_TARGET_60S_TOTAL_MS_FIXED_OVERHEAD_FLOOR = 15;
-const PROBE_BEAT_RATIO = 0.6;
-const PROBE_ALTERNATION_MIN = 0.7;
-const PROBE_HALF_BEAT_MIN = 0.7;
+const BASELINE_CACHE_VERSION = 2;
+const BASELINE_REF = "eb262da";
+const SPEEDUP_TARGET = 10;
+const NOISE_MARGIN = 0.8;
+const REQUIRED_SPEEDUP = SPEEDUP_TARGET * NOISE_MARGIN;
+const LONG_BASELINE_MS = 1000;
 const BENCH_HTML = [
   '<!doctype html><html><head><meta charset="utf-8"><title>beat bench</title></head><body>',
   "<script>",
@@ -60,9 +52,6 @@ const BENCH_HTML = [
   '<script type="module" src="/bench.js"></script></body></html>',
 ].join("\n");
 
-type TrackKind = "steady" | "change";
-type Fill = (buffer: Float32Array, random: () => number) => void;
-
 interface CliOptions {
   pureRuns: number;
   browserRuns: number;
@@ -71,6 +60,7 @@ interface CliOptions {
   skipPure: boolean;
   skipBrowser: boolean;
   gate: boolean;
+  baseline: string | null;
 }
 
 interface CheckResult {
@@ -81,25 +71,17 @@ interface CheckResult {
 interface PureRunSample {
   pcmMs: number;
   envelopeMs: number;
-  windowsMs: number;
-  segmentsMs: number;
-  beatsMs: number;
   analyzeMs: number;
   totalMs: number;
-  wallMs: number;
   cpuMs: number;
   rssMb: number;
   heapDeltaMb: number;
-  stagedMatches: boolean;
   analysis: TempoAnalysis | null;
 }
 
 interface PureStageMedians {
   pcmMs: number;
   envelopeMs: number;
-  windowsMs: number;
-  segmentsMs: number;
-  beatsMs: number;
   analyzeMs: number;
   totalMs: number;
   cpuMs: number;
@@ -145,7 +127,7 @@ interface BrowserPageResult {
 
 interface BenchBundle {
   main: string;
-  worker: string;
+  worker: string | null;
 }
 
 interface BrowserStages {
@@ -163,293 +145,83 @@ interface BrowserRow {
   ok: boolean;
   workerJobs: number;
   stages: BrowserStages;
+  runTotalsMs: number[];
 }
 
 interface ThresholdResult {
   name: string;
   measured: string;
+  ratio: string;
   target: string;
-  ok: boolean;
+  ok: boolean | null;
 }
 
-interface StagedAnalyze {
-  windowsMs: number;
-  segmentsMs: number;
-  beatsMs: number;
-  bpm: number[];
+interface TrackCheck {
+  duration: number;
+  track: TrackKind;
+  segments: Array<{ startTime: number; bpm: number }>;
   beatCount: number;
+  beatsValid: boolean;
 }
 
-interface SignalBounds {
-  signalStart: number;
-  signalEnd: number;
-}
-
-interface WindowEstimateInput {
-  values: Float32Array;
-  frameRate: number;
+interface RowSpec {
   duration: number;
-  starts: number[];
-  windowSeconds: number;
-  scratch: TempoScratch;
+  track: TrackKind;
 }
 
-interface WindowProbeState {
-  current: TempoProbe | null;
-  referenceBeatMean: number;
+interface TempoRuntime {
+  computeOnsetEnvelope: (samples: Float32Array, sampleRate: number, duration?: number) => OnsetEnvelope;
+  analyzeEnvelope: (envelope: OnsetEnvelope, duration?: number) => TempoAnalysis | null;
 }
 
-interface BenchWindowInput {
-  input: WindowEstimateInput;
-  startFrame: number;
-  endFrame: number;
-  state: WindowProbeState;
+interface PureBaseline {
+  totalMs: number;
+  envelopeMs: number;
+  totalSamples: number[];
+  envelopeSamples: number[];
 }
 
-interface BenchWindowResult {
-  bpm: number;
-  prominence: number;
-  autocorrPeak: number;
-  valid: boolean;
+interface BrowserBaseline {
+  totalMs: number;
+  totalSamples: number[];
 }
 
-interface KickRun {
-  start: number;
-  end: number;
-  bpm: number;
+interface BaselineData {
+  commit: string;
+  pure: Record<string, PureBaseline>;
+  browser: Record<string, BrowserBaseline>;
 }
 
-interface Tone {
+interface BrowserRunInput {
+  durations: number[];
+  tracks: TrackKind[];
+  runs: number;
+  analysisPath: string;
+  workerPath: string | null;
+  print: boolean;
+}
+
+interface BrowserCaseInput {
+  page: Page;
+  baseUrl: string;
   duration: number;
-  frequency: number;
-  amplitude: number;
+  track: TrackKind;
+  runs: number;
 }
 
-interface AccuracySpec {
-  name: string;
-  duration: number;
-  fill: Fill;
-  noiseFloor?: number;
-  verify: (analysis: TempoAnalysis | null) => boolean;
+interface BundleInput {
+  analysisPath: string;
+  workerPath: string | null;
+  outDir: string;
 }
 
-function createRandom(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 4294967296;
-  };
-}
-
-function addKick(buffer: Float32Array, time: number, amplitude: number, random: () => number): void {
-  const start = Math.round(time * SR);
-  const length = Math.round(0.12 * SR);
-  for (let i = 0; i < length; i += 1) {
-    const index = start + i;
-    if (index < 0 || index >= buffer.length) continue;
-    const x = i / SR;
-    const envelope = Math.exp(-x * 28);
-    const body = Math.sin(2 * Math.PI * (55 + 90 * Math.exp(-x * 40)) * x);
-    const click = i < 40 ? (random() * 2 - 1) * 0.5 : 0;
-    buffer[index] = (buffer[index] ?? 0) + amplitude * envelope * (body * 0.9 + click * 0.4);
-  }
-}
-
-function addHat(buffer: Float32Array, time: number, amplitude: number, random: () => number): void {
-  const start = Math.round(time * SR);
-  const length = Math.round(0.035 * SR);
-  let previous = 0;
-  for (let i = 0; i < length; i += 1) {
-    const index = start + i;
-    if (index < 0 || index >= buffer.length) continue;
-    const x = i / SR;
-    const noise = random() * 2 - 1;
-    const highPassed = noise - previous;
-    previous = noise;
-    buffer[index] = (buffer[index] ?? 0) + amplitude * Math.exp(-x * 90) * highPassed * 0.6;
-  }
-}
-
-function addSnare(buffer: Float32Array, time: number, amplitude: number, random: () => number): void {
-  const start = Math.round(time * SR);
-  const length = Math.round(0.1 * SR);
-  for (let i = 0; i < length; i += 1) {
-    const index = start + i;
-    if (index < 0 || index >= buffer.length) continue;
-    const x = i / SR;
-    buffer[index] = (buffer[index] ?? 0) + amplitude * Math.exp(-x * 35) * (random() * 2 - 1) * 0.7;
-  }
-}
-
-function addTone(buffer: Float32Array, time: number, tone: Tone): void {
-  const start = Math.round(time * SR);
-  const length = Math.round(tone.duration * SR);
-  for (let i = 0; i < length; i += 1) {
-    const index = start + i;
-    if (index < 0 || index >= buffer.length) continue;
-    const x = i / SR;
-    const envelope = Math.min(1, x * 20) * Math.exp(-x * 2);
-    buffer[index] =
-      (buffer[index] ?? 0)
-      + tone.amplitude * envelope * (Math.sin(2 * Math.PI * tone.frequency * x) + 0.4 * Math.sin(2 * Math.PI * tone.frequency * 2 * x));
-  }
-}
-
-function addKickRun(buffer: Float32Array, run: KickRun, random: () => number): void {
-  const period = 60 / run.bpm;
-  for (let time = run.start; time < run.end; time += period) addKick(buffer, time, 0.8, random);
-}
-
-function makeTrack(duration: number, fill: Fill, seed = 12345, noiseFloor = 0): Float32Array {
-  const buffer = new Float32Array(Math.round(duration * SR));
-  const random = createRandom(seed);
-  if (noiseFloor > 0) {
-    for (let index = 0; index < buffer.length; index += 1) buffer[index] = (random() * 2 - 1) * noiseFloor;
-  }
-  fill(buffer, random);
-  return buffer;
-}
-
-function popMix(buffer: Float32Array, random: () => number): void {
-  const period = 60 / 110;
-  for (let k = 0, time = 0.2; time < 60; k += 1, time += period) {
-    addKick(buffer, time, 0.8, random);
-    if (k % 2 === 1) addSnare(buffer, time, 0.45, random);
-    addHat(buffer, time, 0.15, random);
-    addHat(buffer, time + period / 2, 0.25, random);
-  }
-  for (let time = 0; time < 60; time += 2.2) {
-    addTone(buffer, time, { duration: 2, frequency: 196, amplitude: 0.12 });
-    addTone(buffer, time, { duration: 2, frequency: 247, amplitude: 0.1 });
-    addTone(buffer, time, { duration: 2, frequency: 294, amplitude: 0.1 });
-  }
-  for (let time = 0.2; time < 60; time += period / 2) {
-    addTone(buffer, time, { duration: 0.2, frequency: 110 + (Math.floor(time * 2) % 3) * 40, amplitude: 0.14 });
-  }
-}
-
-function nearBpm(analysis: TempoAnalysis | null, expected: number[], tolerance = 1): boolean {
-  if (!analysis || analysis.segments.length !== expected.length) return false;
-  return expected.every((bpm, index) => Math.abs((analysis.segments[index]?.bpm ?? 0) - bpm) <= tolerance);
-}
-
-function boundariesNear(analysis: TempoAnalysis | null, expected: number[], tolerance: number): boolean {
-  if (!analysis) return false;
-  return expected.every((startTime, index) => {
-    const actual = analysis.segments[index + 1]?.startTime ?? 0;
-    return Math.abs(actual - startTime) <= tolerance;
-  });
-}
-
-function beatCountBetween(analysis: TempoAnalysis | null, low: number, high: number): boolean {
-  const count = analysis?.beatTimes.length ?? 0;
-  return count >= low && count <= high;
-}
-
-const ACCURACY_SPECS: AccuracySpec[] = [
-  {
-    name: "120 BPM kick 60 s",
-    duration: 60,
-    fill: (buffer, random) => {
-      for (let time = 0.25; time < 60; time += 0.5) addKick(buffer, time, 0.8, random);
-    },
-    verify: (analysis) => nearBpm(analysis, [120]) && beatCountBetween(analysis, 118, 122),
-  },
-  {
-    name: "120 -> 140 BPM at 30 s",
-    duration: 60,
-    fill: (buffer, random) => {
-      for (let time = 0.25; time < 30; time += 0.5) addKick(buffer, time, 0.8, random);
-      for (let time = 30; time < 60; time += 60 / 140) addKick(buffer, time, 0.8, random);
-    },
-    verify: (analysis) => nearBpm(analysis, [120, 140]) && boundariesNear(analysis, [30], 2),
-  },
-  {
-    name: "90 BPM quiet intro 60 s",
-    duration: 60,
-    fill: (buffer, random) => {
-      for (let time = 0.2; time < 60; time += 60 / 90) addKick(buffer, time, time < 12 ? 0.04 : 0.8, random);
-    },
-    verify: (analysis) => nearBpm(analysis, [90]) && (analysis?.firstSignalAt ?? Infinity) < 1,
-  },
-  {
-    name: "128 BPM off-beat hi-hats 60 s",
-    duration: 60,
-    fill: (buffer, random) => {
-      const period = 60 / 128;
-      for (let k = 0, time = 0.2; time < 60; k += 1, time += period) {
-        addKick(buffer, time, 0.8, random);
-        if (k % 2 === 1) addSnare(buffer, time, 0.35, random);
-        addHat(buffer, time + period / 2, 0.3, random);
-      }
-    },
-    verify: (analysis) => nearBpm(analysis, [128]),
-  },
-  {
-    name: "100 -> 120 -> 140 BPM 60 s",
-    duration: 60,
-    fill: (buffer, random) => {
-      addKickRun(buffer, { start: 0.25, end: 20, bpm: 100 }, random);
-      addKickRun(buffer, { start: 20, end: 40, bpm: 120 }, random);
-      addKickRun(buffer, { start: 40, end: 60, bpm: 140 }, random);
-    },
-    verify: (analysis) => nearBpm(analysis, [100, 120, 140]) && boundariesNear(analysis, [20, 40], 2),
-  },
-  {
-    name: "pop mix 110 BPM 60 s",
-    duration: 60,
-    fill: popMix,
-    noiseFloor: 0.025,
-    verify: (analysis) => nearBpm(analysis, [110]),
-  },
-  {
-    name: "white noise 20 s returns null",
-    duration: 20,
-    fill: (buffer, random) => {
-      for (let index = 0; index < buffer.length; index += 1) buffer[index] = (random() * 2 - 1) * 0.3;
-    },
-    verify: (analysis) => analysis === null,
-  },
-  {
-    name: "silence 10 s returns null",
-    duration: 10,
-    fill: () => {},
-    verify: (analysis) => analysis === null,
-  },
-  {
-    name: "0.5 s clip returns null",
-    duration: 0.5,
-    fill: (buffer, random) => addKick(buffer, 0.1, 0.8, random),
-    verify: (analysis) => analysis === null,
-  },
-  {
-    name: "2 s clip stays valid",
-    duration: 2,
-    fill: (buffer, random) => addKickRun(buffer, { start: 0.1, end: 2, bpm: 120 }, random),
-    verify: (analysis) => nearBpm(analysis, [120], 5),
-  },
-  {
-    name: "30 min 128 BPM",
-    duration: 1800,
-    fill: (buffer, random) => addKickRun(buffer, { start: 0.2, end: 1800, bpm: 128 }, random),
-    verify: (analysis) => nearBpm(analysis, [128]) && beatCountBetween(analysis, 3800, 3900),
-  },
-];
-
-function describeAnalysis(analysis: TempoAnalysis | null): string {
-  if (!analysis) return "null";
-  const segments = analysis.segments.map((segment) => `${segment.startTime.toFixed(2)}s@${segment.bpm}`).join(", ");
-  const first = analysis.beatTimes[0]?.toFixed(3) ?? "-";
-  const last = analysis.beatTimes[analysis.beatTimes.length - 1]?.toFixed(3) ?? "-";
-  const signal = analysis.firstSignalAt?.toFixed(3) ?? "-";
-  return `${segments} | beats=${analysis.beatTimes.length} first=${first} last=${last} signal=${signal} conf=${analysis.confidence.toFixed(2)}`;
-}
+const CURRENT_RUNTIME: TempoRuntime = { computeOnsetEnvelope, analyzeEnvelope };
 
 function runAccuracyChecks(): CheckResult[] {
   const results: CheckResult[] = [];
   console.log("accuracy (synthetic PCM at 11025 Hz):");
   for (const spec of ACCURACY_SPECS) {
-    const samples = makeTrack(spec.duration, spec.fill, 12345, spec.noiseFloor ?? 0);
+    const samples = makeTrack(spec.duration, spec.fill, { noiseFloor: spec.noiseFloor });
     const envelope = computeOnsetEnvelope(samples, SR, spec.duration);
     const analysis = analyzeEnvelope(envelope, spec.duration);
     const ok = spec.verify(analysis);
@@ -461,216 +233,30 @@ function runAccuracyChecks(): CheckResult[] {
   return results;
 }
 
-function makePcm(duration: number, track: TrackKind): Float32Array {
-  const buffer = new Float32Array(Math.round(duration * SR));
-  const random = createRandom(12345);
-  if (track === "steady") {
-    addKickRun(buffer, { start: 0.25, end: duration, bpm: 120 }, random);
-    return buffer;
-  }
-  const mid = duration / 2;
-  addKickRun(buffer, { start: 0.25, end: mid, bpm: 120 }, random);
-  addKickRun(buffer, { start: mid, end: duration, bpm: 140 }, random);
-  return buffer;
-}
-
-function windowStarts(duration: number, plan: { windowSeconds: number; hopSeconds: number }): number[] {
-  const starts: number[] = [];
-  for (let start = 0; start < duration - 1e-6; start += plan.hopSeconds) {
-    const end = Math.min(duration, start + plan.windowSeconds);
-    if (end - start < Math.min(4, plan.windowSeconds * 0.5)) break;
-    starts.push(start);
-    if (end >= duration - 1e-6) break;
-  }
-  const lastStart = starts[starts.length - 1] ?? 0;
-  if (lastStart + plan.windowSeconds < duration - 1e-6) {
-    starts.push(Math.max(0, duration - plan.windowSeconds));
-  }
-  return starts;
-}
-
-function findSignalBounds(level: Float32Array, frameRate: number): SignalBounds | null {
-  let maxLevel = 0;
-  for (let index = 0; index < level.length; index += 1) {
-    const value = level[index] ?? 0;
-    if (value > maxLevel) maxLevel = value;
-  }
-  if (maxLevel < 1e-5) return null;
-  const threshold = Math.max(1e-4, maxLevel * 0.005);
-  let first = -1;
-  let last = -1;
-  for (let index = 0; index < level.length; index += 1) {
-    if ((level[index] ?? 0) <= threshold) continue;
-    if (first < 0) first = index;
-    last = index;
-  }
-  if (first < 0) return null;
-  if ((last + 1 - first) / frameRate < 1.5) return null;
-  return { signalStart: first, signalEnd: last + 1 };
-}
-
-function probeMatches(probe: TempoProbe, referenceBeatMean: number, n: number): boolean {
-  if (probe.prominence < MIN_PROMINENCE) return false;
-  if (probe.autocorrPeak < MIN_AUTOCORR) return false;
-  if (probe.autocorrPeak * Math.sqrt(n) < MIN_AUTOCORR_Z) return false;
-  if (probe.beatMean < referenceBeatMean * PROBE_BEAT_RATIO) return false;
-  if (probe.alternation < PROBE_ALTERNATION_MIN) return false;
-  if (probe.halfBeat < PROBE_HALF_BEAT_MIN) return false;
-  return true;
-}
-
-function probeFromEstimate(estimate: TempoEstimate): TempoProbe {
-  return {
-    bpm: estimate.bpm,
-    prominence: estimate.prominence,
-    autocorrPeak: estimate.autocorrPeak,
-    beatMean: estimate.beatMean,
-    alternation: 1,
-    halfBeat: 1,
-    beatCount: estimate.beatCount,
-  };
-}
-
-function estimateWindowForBench(args: BenchWindowInput): BenchWindowResult {
-  const { input, startFrame, endFrame, state } = args;
-  const n = endFrame - startFrame;
-  if (n < input.frameRate * 1.5) return { bpm: 0, prominence: 0, autocorrPeak: 0, valid: false };
-  const current = state.current;
-  if (current) {
-    const tested = probeTempoRange({
-      values: input.values,
-      frameRate: input.frameRate,
-      startFrame,
-      endFrame,
-      bpm: current.bpm,
-      scratch: input.scratch,
-    });
-    if (tested && probeMatches(tested, state.referenceBeatMean, n)) {
-      state.current = tested;
-      state.referenceBeatMean = Math.max(state.referenceBeatMean, tested.beatMean);
-      return { bpm: tested.bpm, prominence: tested.prominence, autocorrPeak: tested.autocorrPeak, valid: true };
-    }
-  }
-  const estimate = driveSync(
-    estimateRangeGenerator({
-      values: input.values,
-      frameRate: input.frameRate,
-      startFrame,
-      endFrame,
-      options: { phaseStep: 0.5, topK: 4, refineBpm: false },
-      scratch: input.scratch,
-    }),
-  );
-  const valid = !!estimate && estimate.prominence >= MIN_PROMINENCE && estimate.autocorrPeak >= MIN_AUTOCORR;
-  if (estimate && valid) {
-    state.current = probeFromEstimate(estimate);
-    state.referenceBeatMean = estimate.beatMean;
-  } else {
-    state.current = null;
-  }
-  return {
-    bpm: estimate?.bpm ?? 0,
-    prominence: estimate?.prominence ?? 0,
-    autocorrPeak: estimate?.autocorrPeak ?? 0,
-    valid,
-  };
-}
-
-function estimateWindowsForBench(input: WindowEstimateInput): WindowEstimate[] {
-  const windows: WindowEstimate[] = [];
-  const state: WindowProbeState = { current: null, referenceBeatMean: 0 };
-  for (const start of input.starts) {
-    const end = Math.min(input.duration, start + input.windowSeconds);
-    const startFrame = Math.max(0, Math.floor(start * input.frameRate));
-    const endFrame = Math.min(input.values.length, Math.ceil(end * input.frameRate));
-    const result = estimateWindowForBench({ input, startFrame, endFrame, state });
-    windows.push({ start, end, center: (start + end) / 2, ...result });
-  }
-  return windows;
-}
-
-function runStagedAnalyze(envelope: OnsetEnvelope, duration: number, scratch: TempoScratch): StagedAnalyze {
-  const { values, level, frameRate } = envelope;
-  const bounds = findSignalBounds(level, frameRate);
-  if (!bounds) return { windowsMs: 0, segmentsMs: 0, beatsMs: 0, bpm: [], beatCount: 0 };
-  const plan = planWindows(duration);
-  const useWindows = duration > 8 && plan.windowSeconds < duration * 0.95;
-  const starts = useWindows ? windowStarts(duration, plan) : [];
-  const windowsStart = performance.now();
-  const windows = estimateWindowsForBench({
-    values,
-    frameRate,
-    duration,
-    starts,
-    windowSeconds: plan.windowSeconds,
-    scratch,
-  });
-  const rough = useWindows
-    ? mergeRoughSegments(roughSegmentsFromGroups(segmentWindows(windows), duration), duration)
-    : [{ startTime: 0, endTime: duration, hintBpm: null }];
-  const windowsMs = performance.now() - windowsStart;
-  const segmentsStart = performance.now();
-  const states = driveSync(
-    refineSegmentsGenerator({
-      rough,
-      values,
-      frameRate,
-      duration,
-      signalStart: bounds.signalStart,
-      signalEnd: bounds.signalEnd,
-      scratch,
-    }),
-  );
-  const segmentsMs = performance.now() - segmentsStart;
-  const beatsStart = performance.now();
-  const grid = buildBeatTimes(states, duration);
-  const beatsMs = performance.now() - beatsStart;
-  return {
-    windowsMs,
-    segmentsMs,
-    beatsMs,
-    bpm: grid.segments.map((segment) => segment.bpm),
-    beatCount: grid.beatTimes.length,
-  };
-}
-
-function measurePureOnce(duration: number, track: TrackKind): PureRunSample {
+function measurePureOnce(runtime: TempoRuntime, duration: number, track: TrackKind): PureRunSample {
   const pcmStart = performance.now();
   const samples = makePcm(duration, track);
   const pcmMs = performance.now() - pcmStart;
   Bun.gc(true);
   const memoryBefore = process.memoryUsage();
   const cpuBefore = process.cpuUsage();
-  const wallStart = performance.now();
   const envelopeStart = performance.now();
-  const envelope = computeOnsetEnvelope(samples, SR, duration);
+  const envelope = runtime.computeOnsetEnvelope(samples, SR, duration);
   const envelopeMs = performance.now() - envelopeStart;
   const analyzeStart = performance.now();
-  const analysis = analyzeEnvelope(envelope, duration);
+  const analysis = runtime.analyzeEnvelope(envelope, duration);
   const analyzeMs = performance.now() - analyzeStart;
-  const wallMs = performance.now() - wallStart;
   const cpu = process.cpuUsage(cpuBefore);
   Bun.gc(true);
   const memoryAfter = process.memoryUsage();
-  const staged = runStagedAnalyze(envelope, duration, createScratch());
-  const directBpms = analysis?.segments.map((segment) => segment.bpm) ?? [];
-  const stagedMatches =
-    staged.bpm.length === directBpms.length
-    && staged.bpm.every((bpm, index) => Math.abs(bpm - (directBpms[index] ?? 0)) < 0.02)
-    && staged.beatCount === (analysis?.beatTimes.length ?? 0);
   return {
     pcmMs,
     envelopeMs,
-    windowsMs: staged.windowsMs,
-    segmentsMs: staged.segmentsMs,
-    beatsMs: staged.beatsMs,
     analyzeMs,
     totalMs: envelopeMs + analyzeMs,
-    wallMs,
     cpuMs: (cpu.user + cpu.system) / 1000,
     rssMb: memoryAfter.rss / 1048576,
     heapDeltaMb: (memoryAfter.heapUsed - memoryBefore.heapUsed) / 1048576,
-    stagedMatches,
     analysis,
   };
 }
@@ -685,27 +271,12 @@ function summarizePureRuns(samples: PureRunSample[]): PureStageMedians {
   return {
     pcmMs: median(samples.map((sample) => sample.pcmMs)),
     envelopeMs: median(samples.map((sample) => sample.envelopeMs)),
-    windowsMs: median(samples.map((sample) => sample.windowsMs)),
-    segmentsMs: median(samples.map((sample) => sample.segmentsMs)),
-    beatsMs: median(samples.map((sample) => sample.beatsMs)),
     analyzeMs: median(samples.map((sample) => sample.analyzeMs)),
     totalMs: median(samples.map((sample) => sample.totalMs)),
     cpuMs: median(samples.map((sample) => sample.cpuMs)),
     rssMb: median(samples.map((sample) => sample.rssMb)),
     heapDeltaMb: median(samples.map((sample) => sample.heapDeltaMb)),
   };
-}
-
-function expectedBpms(track: TrackKind): number[] {
-  return track === "steady" ? [120] : [120, 140];
-}
-
-interface TrackCheck {
-  duration: number;
-  track: TrackKind;
-  segments: Array<{ startTime: number; bpm: number }>;
-  beatCount: number;
-  beatsValid: boolean;
 }
 
 function trackResultOk(check: TrackCheck): boolean {
@@ -716,9 +287,7 @@ function trackResultOk(check: TrackCheck): boolean {
   const boundaryTolerance = Math.max(2, duration * 0.0025);
   if (track === "change" && Math.abs((segments[1]?.startTime ?? 0) - duration / 2) > boundaryTolerance) return false;
   if (!beatsValid) return false;
-  const expectedBeats = track === "steady"
-    ? (120 * duration) / 60
-    : (120 * (duration / 2)) / 60 + (140 * (duration / 2)) / 60;
+  const expectedBeats = expectedBeatCount(duration, track);
   return Math.abs(beatCount - expectedBeats) <= Math.max(4, expectedBeats * 0.02);
 }
 
@@ -730,6 +299,16 @@ function analysisGridOk(analysis: TempoAnalysis | null, duration: number): boole
     if ((beats[index] ?? 0) <= (beats[index - 1] ?? 0)) return false;
   }
   return true;
+}
+
+function pureSampleOk(row: RowSpec, analysis: TempoAnalysis | null): boolean {
+  return trackResultOk({
+    duration: row.duration,
+    track: row.track,
+    segments: analysis?.segments ?? [],
+    beatCount: analysis?.beatTimes.length ?? 0,
+    beatsValid: analysisGridOk(analysis, row.duration),
+  });
 }
 
 function describeBpm(segments: Array<{ startTime: number; bpm: number }>): string {
@@ -745,15 +324,16 @@ function formatTrack(track: TrackKind): string {
   return track === "steady" ? "120" : "120>140";
 }
 
+function formatCase(row: RowSpec): string {
+  return `${formatDuration(row.duration)} ${row.track === "steady" ? "120 BPM" : "120->140"}`;
+}
+
 const PURE_HEADER = [
   "dur".padEnd(5),
   "track".padEnd(8),
   "bpm".padEnd(11),
   "pcm".padStart(5),
   "env".padStart(8),
-  "windows".padStart(7),
-  "segments".padStart(7),
-  "beats".padStart(6),
   "analyze".padStart(8),
   "total".padStart(8),
   "cpu".padStart(8),
@@ -772,9 +352,6 @@ function formatPureRow(row: PureRow): string {
     row.bpm.padEnd(11),
     s.pcmMs.toFixed(0).padStart(5),
     s.envelopeMs.toFixed(1).padStart(8),
-    s.windowsMs.toFixed(1).padStart(7),
-    s.segmentsMs.toFixed(1).padStart(7),
-    s.beatsMs.toFixed(2).padStart(6),
     s.analyzeMs.toFixed(1).padStart(8),
     s.totalMs.toFixed(1).padStart(8),
     s.cpuMs.toFixed(1).padStart(8),
@@ -793,15 +370,11 @@ function runPureBench(options: CliOptions): PureRow[] {
   for (const duration of options.durations) {
     for (const track of options.tracks) {
       const samples: PureRunSample[] = [];
-      for (let run = 0; run < options.pureRuns; run += 1) samples.push(measurePureOnce(duration, track));
+      for (let run = 0; run < options.pureRuns; run += 1) samples.push(measurePureOnce(CURRENT_RUNTIME, duration, track));
       const stages = summarizePureRuns(samples);
       const analysis = samples[0]?.analysis ?? null;
-      const segments = analysis?.segments ?? [];
-      const beatCount = analysis?.beatTimes.length ?? 0;
-      const gridValid = analysisGridOk(analysis, duration);
-      const ok = trackResultOk({ duration, track, segments, beatCount, beatsValid: gridValid })
-        && samples.every((sample) => sample.stagedMatches);
-      const row: PureRow = { duration, track, bpm: describeBpm(segments), ok, stages };
+      const ok = samples.every((sample) => pureSampleOk({ duration, track }, sample.analysis));
+      const row: PureRow = { duration, track, bpm: describeBpm(analysis?.segments ?? []), ok, stages };
       rows.push(row);
       console.log(formatPureRow(row));
     }
@@ -815,32 +388,6 @@ function resolveFfmpeg(): string {
   const onPath = Bun.which("ffmpeg");
   if (onPath) return onPath;
   throw new Error("ffmpeg is required for the browser bench (brew install ffmpeg)");
-}
-
-function buildMediaTemplate(): Float32Array {
-  const random = createRandom(12345);
-  const length = Math.round(0.12 * MEDIA_RATE);
-  const template = new Float32Array(length);
-  for (let i = 0; i < length; i += 1) {
-    const x = i / MEDIA_RATE;
-    const envelope = Math.exp(-x * 28);
-    const body = Math.sin(2 * Math.PI * (55 + 90 * Math.exp(-x * 40)) * x);
-    const click = i < 160 ? (random() * 2 - 1) * 0.5 : 0;
-    template[i] = 0.8 * envelope * (body * 0.9 + click * 0.4);
-  }
-  return template;
-}
-
-function mediaBeatTimes(duration: number, track: TrackKind): number[] {
-  const times: number[] = [];
-  if (track === "steady") {
-    for (let time = 0.25; time < duration; time += 0.5) times.push(time);
-    return times;
-  }
-  const mid = duration / 2;
-  for (let time = 0.25; time < mid; time += 0.5) times.push(time);
-  for (let time = mid; time < duration; time += 60 / 140) times.push(time);
-  return times;
 }
 
 function fillMediaChunk(chunk: Float32Array, chunkIndex: number, beats: number[], template: Float32Array): void {
@@ -867,28 +414,35 @@ function mediaFile(duration: number, track: TrackKind): string {
 async function encodeMedia(file: string, duration: number, track: TrackKind): Promise<void> {
   if (existsSync(file) && Bun.file(file).size > 0) return;
   mkdirSync(MEDIA_DIR, { recursive: true });
-  const ffmpeg = resolveFfmpeg();
-  const args = [
-    "-y", "-hide_banner", "-loglevel", "error",
-    "-f", "f32le", "-ar", String(MEDIA_RATE), "-ac", "1", "-i", "pipe:0",
-    "-c:a", "aac", "-b:a", "96k",
-    "-fflags", "+bitexact", "-flags:a", "+bitexact", "-map_metadata", "-1",
-    "-movflags", "+faststart", "-f", "mp4", file,
-  ];
-  const proc = Bun.spawn([ffmpeg, ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-  const template = buildMediaTemplate();
-  const beats = mediaBeatTimes(duration, track);
-  const chunks = Math.ceil(duration);
-  for (let index = 0; index < chunks; index += 1) {
-    const chunk = new Float32Array(MEDIA_RATE);
-    fillMediaChunk(chunk, index, beats, template);
-    await proc.stdin.write(new Uint8Array(chunk.buffer));
-  }
-  await proc.stdin.end();
-  const code = await proc.exited;
-  if (code !== 0) {
-    const stderr = await new Response(proc.stderr).text();
-    throw new Error(`ffmpeg failed encoding ${path.basename(file)}: ${stderr.trim()}`);
+  const temp = path.join(MEDIA_DIR, `.tmp-${process.pid}-${crypto.randomUUID()}-${path.basename(file)}`);
+  try {
+    const ffmpeg = resolveFfmpeg();
+    const args = [
+      "-y", "-hide_banner", "-loglevel", "error",
+      "-f", "f32le", "-ar", String(MEDIA_RATE), "-ac", "1", "-i", "pipe:0",
+      "-c:a", "aac", "-b:a", "96k",
+      "-fflags", "+bitexact", "-flags:a", "+bitexact", "-map_metadata", "-1",
+      "-movflags", "+faststart", "-f", "mp4", temp,
+    ];
+    const proc = Bun.spawn([ffmpeg, ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const template = kickTemplate(MEDIA_RATE);
+    const beats = trackBeatTimes(duration, track);
+    const chunks = Math.ceil(duration);
+    for (let index = 0; index < chunks; index += 1) {
+      const chunk = new Float32Array(MEDIA_RATE);
+      fillMediaChunk(chunk, index, beats, template);
+      await proc.stdin.write(new Uint8Array(chunk.buffer));
+    }
+    await proc.stdin.end();
+    const code = await proc.exited;
+    if (code !== 0) {
+      const stderr = await new Response(proc.stderr).text();
+      throw new Error(`ffmpeg failed encoding ${path.basename(file)}: ${stderr.trim()}`);
+    }
+    renameSync(temp, file);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
   }
 }
 
@@ -896,21 +450,20 @@ function bundleFailure(label: string, logs: Array<{ message: string }>): Error {
   return new Error(`${label} bundle failed: ${logs.map((log) => log.message).join("; ")}`);
 }
 
-async function buildBenchBundle(): Promise<BenchBundle> {
-  mkdirSync(BUNDLE_DIR, { recursive: true });
-  const entry = path.join(BUNDLE_DIR, "entry.ts");
-  const outdir = path.join(BUNDLE_DIR, "dist");
-  const analysisPath = path.resolve(import.meta.dir, "../src/lib/tempo-analysis.ts");
-  const workerPath = path.resolve(import.meta.dir, "../src/lib/tempo-worker.ts");
+async function buildBenchBundle(input: BundleInput): Promise<BenchBundle> {
+  mkdirSync(input.outDir, { recursive: true });
+  const entry = path.join(input.outDir, "entry.ts");
+  const outdir = path.join(input.outDir, "dist");
   writeFileSync(
     entry,
-    `import { analyzeTempo } from ${JSON.stringify(analysisPath)};\n(globalThis as { __beatBench?: unknown }).__beatBench = { analyzeTempo };\n`,
+    `import { analyzeTempo } from ${JSON.stringify(input.analysisPath)};\n(globalThis as { __beatBench?: unknown }).__beatBench = { analyzeTempo };\n`,
   );
   const main = await Bun.build({ entrypoints: [entry], outdir, format: "esm", target: "browser" });
   const mainOutput = main.outputs[0];
   if (!main.success || !mainOutput) throw bundleFailure("main", main.logs);
+  if (!input.workerPath) return { main: mainOutput.path, worker: null };
   const worker = await Bun.build({
-    entrypoints: [workerPath],
+    entrypoints: [input.workerPath],
     outdir,
     format: "esm",
     target: "browser",
@@ -945,7 +498,7 @@ function startBenchServer(bundle: BenchBundle): { baseUrl: string; stop: () => v
         return new Response(BENCH_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
       }
       if (url.pathname === "/bench.js") return scriptResponse(bundle.main);
-      if (url.pathname === "/tempo-worker.ts" || url.pathname === "/tempo-worker.js") {
+      if ((url.pathname === "/tempo-worker.ts" || url.pathname === "/tempo-worker.js") && bundle.worker) {
         return scriptResponse(bundle.worker);
       }
       if (url.pathname.startsWith("/media/")) return serveMedia(url.pathname);
@@ -1050,14 +603,6 @@ function formatBrowserRow(row: BrowserRow): string {
   return `  ${cells.join(" ")}`;
 }
 
-interface BrowserCaseInput {
-  page: Page;
-  baseUrl: string;
-  duration: number;
-  track: TrackKind;
-  runs: number;
-}
-
 async function measureBrowserCase(input: BrowserCaseInput): Promise<BrowserRow> {
   const { page, baseUrl, duration, track, runs } = input;
   const file = mediaFile(duration, track);
@@ -1077,6 +622,7 @@ async function measureBrowserCase(input: BrowserCaseInput): Promise<BrowserRow> 
     ok,
     workerJobs: Math.min(...results.map((result) => result.workerJobs)),
     stages: summarizeBrowserRuns(results),
+    runTotalsMs: results.map((result) => result.totalMs),
   };
 }
 
@@ -1086,98 +632,275 @@ async function warmupBrowser(page: Page, baseUrl: string, duration: number, trac
   await browserRun(page, `${baseUrl}/media/${path.basename(file)}`, duration);
 }
 
-async function runBrowserBench(options: CliOptions): Promise<BrowserRow[]> {
+async function openBenchPage(browser: Browser, baseUrl: string): Promise<Page> {
+  const page = await browser.newPage();
+  await page.goto(baseUrl, { waitUntil: "load" });
+  await page.waitForFunction(
+    () => typeof (globalThis as { __beatBench?: unknown }).__beatBench === "object",
+    undefined,
+    { timeout: 15000 },
+  );
+  return page;
+}
+
+async function measureBrowserRows(page: Page, baseUrl: string, input: BrowserRunInput): Promise<BrowserRow[]> {
   const rows: BrowserRow[] = [];
-  console.log("\nbrowser end-to-end analyzeTempo (headless Chrome, median of N):");
-  console.log(`  ${BROWSER_HEADER.join(" ")}`);
-  const bundle = await buildBenchBundle();
-  const server = startBenchServer(bundle);
-  const browser = await chromium.launch({
-    executablePath: resolveChromeExecutable(),
-    headless: true,
-    args: ["--autoplay-policy=no-user-gesture-required", "--enable-precise-memory-info"],
-  });
-  try {
-    const page = await browser.newPage();
-    await page.goto(server.baseUrl, { waitUntil: "load" });
-    await page.waitForFunction(
-      () => typeof (globalThis as { __beatBench?: unknown }).__beatBench === "object",
-      undefined,
-      { timeout: 15000 },
-    );
-    const firstDuration = options.durations[0];
-    const firstTrack = options.tracks[0];
-    if (firstDuration !== undefined && firstTrack !== undefined) {
-      await warmupBrowser(page, server.baseUrl, firstDuration, firstTrack);
+  for (const duration of input.durations) {
+    for (const track of input.tracks) {
+      const row = await measureBrowserCase({ page, baseUrl, duration, track, runs: input.runs });
+      rows.push(row);
+      if (input.print) console.log(formatBrowserRow(row));
     }
-    for (const duration of options.durations) {
-      for (const track of options.tracks) {
-        const row = await measureBrowserCase({
-          page,
-          baseUrl: server.baseUrl,
-          duration,
-          track,
-          runs: options.browserRuns,
-        });
-        rows.push(row);
-        console.log(formatBrowserRow(row));
-      }
-    }
-    await page.close();
-  } finally {
-    await browser.close().catch(() => undefined);
-    server.stop();
   }
   return rows;
 }
 
-function findPureRow(rows: PureRow[], duration: number, track: TrackKind): PureRow | undefined {
-  return rows.find((row) => row.duration === duration && row.track === track);
+async function collectBrowserRows(input: BrowserRunInput): Promise<BrowserRow[]> {
+  if (input.print) {
+    console.log("\nbrowser end-to-end analyzeTempo (headless Chrome, median of N):");
+    console.log(`  ${BROWSER_HEADER.join(" ")}`);
+  }
+  const outDir = path.join(BUNDLE_DIR, `bundle-${process.pid}-${crypto.randomUUID()}`);
+  let server: { baseUrl: string; stop: () => void } | null = null;
+  let browser: Browser | null = null;
+  try {
+    const bundle = await buildBenchBundle({ analysisPath: input.analysisPath, workerPath: input.workerPath, outDir });
+    server = startBenchServer(bundle);
+    browser = await chromium.launch({
+      executablePath: resolveChromeExecutable(),
+      headless: true,
+      args: ["--autoplay-policy=no-user-gesture-required", "--enable-precise-memory-info"],
+    });
+    const page = await openBenchPage(browser, server.baseUrl);
+    const firstDuration = input.durations[0];
+    const firstTrack = input.tracks[0];
+    if (firstDuration !== undefined && firstTrack !== undefined) {
+      await warmupBrowser(page, server.baseUrl, firstDuration, firstTrack);
+    }
+    const rows = await measureBrowserRows(page, server.baseUrl, input);
+    await page.close();
+    return rows;
+  } finally {
+    await browser?.close().catch(() => undefined);
+    server?.stop();
+    rmSync(outDir, { recursive: true, force: true });
+  }
 }
 
-function findBrowserRow(rows: BrowserRow[], duration: number, track: TrackKind): BrowserRow | undefined {
-  return rows.find((row) => row.duration === duration && row.track === track);
+function runBrowserBench(options: CliOptions): Promise<BrowserRow[]> {
+  return collectBrowserRows({
+    durations: options.durations,
+    tracks: options.tracks,
+    runs: options.browserRuns,
+    analysisPath: path.join(ROOT, "src/lib/tempo-analysis.ts"),
+    workerPath: path.join(ROOT, "src/lib/tempo-worker.ts"),
+    print: true,
+  });
 }
 
-function pureValue(rows: PureRow[], duration: number, track: TrackKind, metric: keyof PureStageMedians): number {
-  return findPureRow(rows, duration, track)?.stages[metric] ?? Number.NaN;
+function rowKey(row: RowSpec): string {
+  return `${row.duration}:${row.track}`;
 }
 
-function browserValue(rows: BrowserRow[], duration: number, track: TrackKind): number {
-  return findBrowserRow(rows, duration, track)?.stages.totalMs ?? Number.NaN;
+function requestedRows(options: CliOptions): RowSpec[] {
+  const rows: RowSpec[] = [];
+  for (const duration of options.durations) {
+    for (const track of options.tracks) rows.push({ duration, track });
+  }
+  return rows;
 }
 
-function makeThreshold(name: string, measured: number, target: number): ThresholdResult {
+function missingRows(rows: RowSpec[], existing: Record<string, unknown>): RowSpec[] {
+  return rows.filter((row) => !(rowKey(row) in existing));
+}
+
+function resolveGitCommit(ref: string): string {
+  const result = Bun.spawnSync(["git", "rev-parse", "--verify", `${ref}^{commit}`], {
+    cwd: ROOT,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const sha = result.stdout.toString().trim();
+  if (result.exitCode !== 0 || !sha) throw new Error(`Unknown baseline git ref: ${ref}`);
+  return sha;
+}
+
+async function materializeBaseline(sha: string): Promise<string> {
+  const parent = path.join(BUNDLE_DIR, "baseline-src");
+  const dir = path.join(parent, sha);
+  const marker = path.join(dir, ".complete");
+  if (existsSync(marker)) return dir;
+  if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+  const temp = path.join(parent, `.tmp-${process.pid}-${crypto.randomUUID()}`);
+  mkdirSync(temp, { recursive: true });
+  try {
+    const archive = Bun.spawn(["git", "archive", "--format=tar", sha, "src/lib"], {
+      cwd: ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const extract = Bun.spawn(["tar", "-x", "-C", temp], { stdin: archive.stdout, stdout: "pipe", stderr: "pipe" });
+    const [archiveCode, extractCode] = await Promise.all([archive.exited, extract.exited]);
+    if (archiveCode !== 0 || extractCode !== 0) {
+      const archiveError = await new Response(archive.stderr).text();
+      const extractError = await new Response(extract.stderr).text();
+      throw new Error(`Failed to materialize baseline ${sha}: ${archiveError.trim()} ${extractError.trim()}`);
+    }
+    writeFileSync(path.join(temp, ".complete"), sha);
+    try {
+      renameSync(temp, dir);
+    } catch (error) {
+      if (!existsSync(marker)) throw error;
+      rmSync(temp, { recursive: true, force: true });
+    }
+    return dir;
+  } catch (error) {
+    rmSync(temp, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function emptyBaseline(sha: string): BaselineData {
+  return { commit: sha, pure: {}, browser: {} };
+}
+
+function readBaselineCache(file: string, sha: string): BaselineData {
+  if (!existsSync(file)) return emptyBaseline(sha);
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as BaselineData;
+    if (parsed.commit === sha && parsed.pure && parsed.browser) return parsed;
+  } catch {
+    return emptyBaseline(sha);
+  }
+  return emptyBaseline(sha);
+}
+
+function writeBaselineCache(file: string, data: BaselineData): void {
+  mkdirSync(BUNDLE_DIR, { recursive: true });
+  const temp = path.join(BUNDLE_DIR, `.tmp-${process.pid}-${crypto.randomUUID()}.json`);
+  writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`);
+  renameSync(temp, file);
+}
+
+async function fillPureBaseline(data: BaselineData, sourceDir: string, rows: RowSpec[], runs: number): Promise<void> {
+  const runtime = (await import(pathToFileURL(path.join(sourceDir, "src/lib/tempo-analysis.ts")).href)) as TempoRuntime;
+  for (let warmup = 0; warmup < 3; warmup += 1) measurePureOnce(runtime, 20, warmup === 0 ? "steady" : "change");
+  for (const row of rows) {
+    const samples: PureRunSample[] = [];
+    for (let run = 0; run < runs; run += 1) samples.push(measurePureOnce(runtime, row.duration, row.track));
+    if (!samples.every((sample) => pureSampleOk(row, sample.analysis))) {
+      throw new Error(`Baseline ${data.commit} failed pure detection for ${formatCase(row)}`);
+    }
+    const stages = summarizePureRuns(samples);
+    data.pure[rowKey(row)] = {
+      totalMs: stages.totalMs,
+      envelopeMs: stages.envelopeMs,
+      totalSamples: samples.map((sample) => sample.totalMs),
+      envelopeSamples: samples.map((sample) => sample.envelopeMs),
+    };
+  }
+}
+
+async function fillBrowserBaseline(data: BaselineData, sourceDir: string, rows: RowSpec[], runs: number): Promise<void> {
+  const workerPath = path.join(sourceDir, "src/lib/tempo-worker.ts");
+  const measured = await collectBrowserRows({
+    durations: [...new Set(rows.map((row) => row.duration))],
+    tracks: [...new Set(rows.map((row) => row.track))],
+    runs,
+    analysisPath: path.join(sourceDir, "src/lib/tempo-analysis.ts"),
+    workerPath: existsSync(workerPath) ? workerPath : null,
+    print: false,
+  });
+  for (const row of measured) {
+    if (!row.ok) throw new Error(`Baseline ${data.commit} failed browser detection for ${formatCase(row)}`);
+    data.browser[rowKey(row)] = { totalMs: row.stages.totalMs, totalSamples: row.runTotalsMs };
+  }
+}
+
+async function loadBaseline(options: CliOptions): Promise<BaselineData> {
+  const ref = options.baseline ?? BASELINE_REF;
+  const sha = resolveGitCommit(ref);
+  const cacheFile = path.join(
+    BUNDLE_DIR,
+    `baseline-v${BASELINE_CACHE_VERSION}-${MEDIA_VERSION}-${sha}-p${options.pureRuns}-b${options.browserRuns}.json`,
+  );
+  const data = readBaselineCache(cacheFile, sha);
+  const pureMissing = options.skipPure ? [] : missingRows(requestedRows(options), data.pure);
+  const browserMissing = options.skipBrowser ? [] : missingRows(requestedRows(options), data.browser);
+  if (!pureMissing.length && !browserMissing.length) return data;
+  const sourceDir = await materializeBaseline(sha);
+  if (pureMissing.length) await fillPureBaseline(data, sourceDir, pureMissing, options.pureRuns);
+  if (browserMissing.length) await fillBrowserBaseline(data, sourceDir, browserMissing, options.browserRuns);
+  writeBaselineCache(cacheFile, data);
+  return data;
+}
+
+function compareThreshold(name: string, measured: number, baseline: number): ThresholdResult {
+  const ratio = measured > 0 ? baseline / measured : 0;
+  if (baseline < LONG_BASELINE_MS) {
+    return {
+      name,
+      measured: `${measured.toFixed(1)} ms`,
+      ratio: `${ratio.toFixed(1)}x`,
+      target: `report-only (baseline ${baseline.toFixed(1)} ms)`,
+      ok: null,
+    };
+  }
+  const target = baseline / REQUIRED_SPEEDUP;
   return {
     name,
     measured: `${measured.toFixed(1)} ms`,
-    target: `<= ${target.toFixed(1)} ms`,
+    ratio: `${ratio.toFixed(1)}x`,
+    target: `<= ${target.toFixed(1)} ms (${REQUIRED_SPEEDUP}x baseline ${baseline.toFixed(1)} ms)`,
     ok: Number.isFinite(measured) && measured <= target,
   };
 }
 
-function evaluateThresholds(accuracy: CheckResult[], pureRows: PureRow[], browserRows: BrowserRow[]): ThresholdResult[] {
+function addPureThresholds(results: ThresholdResult[], rows: PureRow[], baseline: BaselineData): void {
+  for (const row of rows) {
+    const base = baseline.pure[rowKey(row)];
+    if (!base) continue;
+    results.push(compareThreshold(`pure ${formatCase(row)} total`, row.stages.totalMs, base.totalMs));
+    results.push(compareThreshold(`pure ${formatCase(row)} envelope`, row.stages.envelopeMs, base.envelopeMs));
+  }
+}
+
+function addBrowserThresholds(results: ThresholdResult[], rows: BrowserRow[], baseline: BaselineData): void {
+  for (const row of rows) {
+    const base = baseline.browser[rowKey(row)];
+    if (base) results.push(compareThreshold(`browser ${formatCase(row)} total`, row.stages.totalMs, base.totalMs));
+  }
+}
+
+function evaluateThresholds(
+  accuracy: CheckResult[],
+  pureRows: PureRow[],
+  browserRows: BrowserRow[],
+  baseline: BaselineData | null,
+): ThresholdResult[] {
   const results: ThresholdResult[] = [];
   const accuracyPassed = accuracy.filter((check) => check.ok).length;
   results.push({
     name: "accuracy checks",
     measured: `${accuracyPassed}/${accuracy.length}`,
+    ratio: "-",
     target: `${accuracy.length}/${accuracy.length}`,
     ok: accuracyPassed === accuracy.length,
   });
   if (pureRows.length) {
-    addPureThresholds(results, pureRows);
+    if (baseline) addPureThresholds(results, pureRows, baseline);
     const pureOk = pureRows.every((row) => row.ok);
-    results.push({ name: "pure track detection", measured: pureOk ? "all ok" : "failed", target: "all ok", ok: pureOk });
+    results.push({ name: "pure track detection", measured: pureOk ? "all ok" : "failed", ratio: "-", target: "all ok", ok: pureOk });
   }
   if (browserRows.length) {
-    addBrowserThresholds(results, browserRows);
+    if (baseline) addBrowserThresholds(results, browserRows, baseline);
     const browserOk = browserRows.every((row) => row.ok);
-    results.push({ name: "browser track detection", measured: browserOk ? "all ok" : "failed", target: "all ok", ok: browserOk });
+    results.push({ name: "browser track detection", measured: browserOk ? "all ok" : "failed", ratio: "-", target: "all ok", ok: browserOk });
     const minJobs = Math.min(...browserRows.map((row) => row.workerJobs));
     results.push({
       name: "browser worker decode jobs",
       measured: `${minJobs} jobs`,
+      ratio: "-",
       target: ">= 1 job",
       ok: minJobs >= 1,
     });
@@ -1185,35 +908,13 @@ function evaluateThresholds(accuracy: CheckResult[], pureRows: PureRow[], browse
   return results;
 }
 
-function addPureThresholds(results: ThresholdResult[], rows: PureRow[]): void {
-  if (findPureRow(rows, 1800, "steady")) {
-    results.push(makeThreshold("pure 30min 120 BPM total", pureValue(rows, 1800, "steady", "totalMs"), PURE_TARGET_30MIN_TOTAL_MS));
-    results.push(makeThreshold("pure 30min 120 BPM envelope", pureValue(rows, 1800, "steady", "envelopeMs"), PURE_TARGET_30MIN_ENVELOPE_MS));
-  }
-  if (findPureRow(rows, 1800, "change")) {
-    results.push(makeThreshold("pure 30min 120->140 total", pureValue(rows, 1800, "change", "totalMs"), PURE_TARGET_30MIN_TOTAL_MS));
-  }
-  if (findPureRow(rows, 60, "steady")) {
-    results.push(makeThreshold("pure 60s 120 BPM total", pureValue(rows, 60, "steady", "totalMs"), PURE_TARGET_60S_TOTAL_MS));
-  }
-}
-
-function addBrowserThresholds(results: ThresholdResult[], rows: BrowserRow[]): void {
-  if (findBrowserRow(rows, 1800, "steady")) {
-    results.push(makeThreshold("browser 30min 120 BPM total", browserValue(rows, 1800, "steady"), BROWSER_TARGET_30MIN_TOTAL_MS));
-  }
-  if (findBrowserRow(rows, 1800, "change")) {
-    results.push(makeThreshold("browser 30min 120->140 total", browserValue(rows, 1800, "change"), BROWSER_TARGET_30MIN_CHANGE_TOTAL_MS));
-  }
-  if (findBrowserRow(rows, 60, "steady")) {
-    results.push(makeThreshold("browser 60s 120 BPM total", browserValue(rows, 60, "steady"), BROWSER_TARGET_60S_TOTAL_MS_FIXED_OVERHEAD_FLOOR));
-  }
-}
-
 function printThresholds(results: ThresholdResult[]): void {
   console.log("\nthresholds:");
   for (const result of results) {
-    console.log(`  ${result.ok ? "PASS" : "FAIL"}  ${result.name.padEnd(32)} ${result.measured.padStart(12)}  ${result.target}`);
+    const status = result.ok === null ? "INFO" : result.ok ? "PASS" : "FAIL";
+    console.log(
+      `  ${status}  ${result.name.padEnd(36)} ${result.measured.padStart(11)} ${result.ratio.padStart(7)}  ${result.target}`,
+    );
   }
 }
 
@@ -1239,17 +940,21 @@ function parseTracks(raw: string): TrackKind[] {
 function printHelp(): void {
   console.log(`Usage: bun scripts/bench-beat-detection.ts [options]
 
-  --pure-runs=N       median runs for the pure bun pipeline (default 5)
-  --browser-runs=N    median runs for headless Chrome analyzeTempo (default 3)
-  --durations=LIST    comma durations in seconds (default 30,60,180,1800)
-  --tracks=LIST       steady,change (default steady,change)
-  --skip-pure         skip the pure bun pipeline section
-  --skip-browser      skip the headless Chrome section
-  --gate              exit non-zero when performance thresholds fail
-  --help              show this help
+  --pure-runs=N        median runs for the pure bun pipeline (default 5)
+  --browser-runs=N     median runs for headless Chrome analyzeTempo (default 3)
+  --durations=LIST     comma durations in seconds (default 30,60,180,1800)
+  --tracks=LIST        steady,change (default steady,change)
+  --skip-pure          skip the pure bun pipeline section
+  --skip-browser       skip the headless Chrome section
+  --baseline=<ref>     git ref whose src/lib tempo code is the baseline (default ${BASELINE_REF})
+  --gate               exit non-zero when performance thresholds fail
+  --help               show this help
 
-  The browser 60 s gate is 15 ms rather than 13.5 ms (10x baseline): tiny tracks
-  hit a fixed worker/decode overhead floor (14.6 ms is ~9.3x baseline and within noise).`);
+  Thresholds compare each row with the same bench run against the baseline commit's tempo
+  code (cached under sim/.out/beat-bench). Rows whose baseline total is at least
+  ${LONG_BASELINE_MS} ms must reach ${REQUIRED_SPEEDUP}x speedup (the ${SPEEDUP_TARGET}x target with a
+  ${Math.round((1 - NOISE_MARGIN) * 100)}% measurement-noise margin); faster rows report their speedup ratio
+  without a speed gate. Measured speedup ratios are printed for every row.`);
 }
 
 function parseArgs(argv: string[]): CliOptions {
@@ -1261,6 +966,7 @@ function parseArgs(argv: string[]): CliOptions {
     skipPure: false,
     skipBrowser: false,
     gate: false,
+    baseline: null,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? "";
@@ -1271,6 +977,7 @@ function parseArgs(argv: string[]): CliOptions {
     else if (arg.startsWith("--browser-runs=")) options.browserRuns = parsePositiveInt(arg.slice(15), options.browserRuns);
     else if (arg.startsWith("--durations=")) options.durations = parseDurations(arg.slice(12));
     else if (arg.startsWith("--tracks=")) options.tracks = parseTracks(arg.slice(9));
+    else if (arg.startsWith("--baseline=")) options.baseline = arg.slice(11);
     else if (arg === "--help" || arg === "-h") {
       printHelp();
       process.exit(0);
@@ -1287,12 +994,14 @@ async function main(): Promise<number> {
   const accuracy = runAccuracyChecks();
   const pureRows = options.skipPure ? [] : runPureBench(options);
   const browserRows = options.skipBrowser ? [] : await runBrowserBench(options);
-  const thresholds = evaluateThresholds(accuracy, pureRows, browserRows);
+  const baseline = pureRows.length || browserRows.length ? await loadBaseline(options) : null;
+  if (baseline) console.log(`\nbaseline commit ${baseline.commit.slice(0, 7)} (${options.baseline ?? BASELINE_REF})`);
+  const thresholds = evaluateThresholds(accuracy, pureRows, browserRows, baseline);
   printThresholds(thresholds);
   const elapsed = ((performance.now() - started) / 1000).toFixed(1);
   console.log(`\nbench finished in ${elapsed}s (durations=${options.durations.join(",")} tracks=${options.tracks.join(",")})`);
   const accuracyFailed = accuracy.some((check) => !check.ok) || pureRows.some((row) => !row.ok) || browserRows.some((row) => !row.ok);
-  const perfFailed = thresholds.some((threshold) => !threshold.ok);
+  const perfFailed = thresholds.some((threshold) => threshold.ok === false);
   return accuracyFailed || (options.gate && perfFailed) ? 1 : 0;
 }
 

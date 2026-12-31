@@ -24,13 +24,6 @@ interface RailSnapshot {
   bpmValue: string;
 }
 
-/**
- * Bug replay (fixed in 862018d): the pre-hydration boot script only wrote pane attributes
- * present in storage, so with stored {"lyrics":false} the Tempo panel did not grow before
- * hydration and the rail snapped ~386px when React mounted. Blocks JS chunks to measure
- * the SSR layout, then asserts the hydrated rail is identical (no snap) with saved tempo
- * state restored from storage.
- */
 export default defineScenario({
   name: "replay-prehydration-panes",
   tags: ["replay", "layout", "boot"],

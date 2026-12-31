@@ -1,5 +1,3 @@
-import type { Fft } from "./tempo-types";
-
 export interface RealFftPlan {
   size: number;
   half: number;
@@ -78,30 +76,6 @@ function applyButterflies(re: Float32Array, im: Float32Array, tables: ButterflyT
       }
     }
   }
-}
-
-function buildSignedTrigTables(size: number): { cosTable: Float32Array; sinTable: Float32Array } {
-  const half = size >> 1;
-  const cosTable = new Float32Array(half);
-  const sinTable = new Float32Array(half);
-  for (let index = 0; index < half; index += 1) {
-    const angle = (-2 * Math.PI * index) / size;
-    cosTable[index] = Math.cos(angle);
-    sinTable[index] = Math.sin(angle);
-  }
-  return { cosTable, sinTable };
-}
-
-export function createFft(size: number): Fft {
-  const rev = bitReversePermutation(size, levelsFor(size));
-  const { cosTable, sinTable } = buildSignedTrigTables(size);
-  return {
-    size,
-    transform(re, im) {
-      applyBitReversal(re, im, rev);
-      applyButterflies(re, im, { cosTable, sinTable, stride: 1 });
-    },
-  };
 }
 
 function buildRealTrigTables(size: number): { cosTable: Float32Array; sinTable: Float32Array } {
