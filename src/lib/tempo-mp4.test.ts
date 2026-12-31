@@ -503,6 +503,12 @@ function findFourcc(buffer: ArrayBuffer, type: string): number {
   throw new Error(`fourcc ${type} not found`);
 }
 
+function mutateByte(buffer: ArrayBuffer, offset: number, value: number): ArrayBuffer {
+  const copy = buffer.slice(0);
+  new Uint8Array(copy)[offset] = value;
+  return copy;
+}
+
 function mutateU32(buffer: ArrayBuffer, offset: number, value: number): ArrayBuffer {
   const copy = buffer.slice(0);
   new DataView(copy).setUint32(offset, value >>> 0);
@@ -546,6 +552,13 @@ describe("mp4 audio demuxer", () => {
     expect(track?.channels).toBe(2);
   });
 
+  test("explicit ASC sample rate falls back to the sample entry rate when zero", () => {
+    const rng = createRng(0x5a3);
+    const built = buildMp4(simpleSpec({ rateIndex: 15, explicitRate: 0, entrySampleRate: 48000 }), rng);
+    expect(built.expected.sampleRate).toBe(48000);
+    expectTrack(demuxMp4Audio(built.buffer), built.expected);
+  });
+
   test("missing edit list or movie header keeps the full sample range", () => {
     const rng = createRng(0xe1e7);
     const edits = [{ duration: 200, mediaTime: 500 }];
@@ -566,6 +579,35 @@ describe("mp4 audio demuxer", () => {
     expect(demuxMp4Audio(buildMp4(simpleSpec({ ascBytes: new Uint8Array([0x12]) }), rng).buffer)).toBeNull();
     expect(demuxMp4Audio(buildMp4(simpleSpec({ handler: "vide" }), rng).buffer)).toBeNull();
     expect(demuxMp4Audio(buildMp4(simpleSpec({ timescale: 0 }), rng).buffer)).toBeNull();
+  });
+
+  test("malformed esds descriptor lengths return null", () => {
+    const rng = createRng(0xe5d5);
+    const valid = buildMp4(simpleSpec(), rng).buffer;
+    expect(demuxMp4Audio(valid)).not.toBeNull();
+    const esds = findFourcc(valid, "esds");
+    expect(demuxMp4Audio(mutateByte(valid, esds + 29, 0x7f))).toBeNull();
+    expect(demuxMp4Audio(mutateByte(valid, esds + 9, 0x7f))).toBeNull();
+    expect(demuxMp4Audio(mutateByte(valid, esds + 29, 0x85))).toBeNull();
+  });
+
+  test("uniform stsz claiming more sample bytes than the file returns null", () => {
+    const rng = createRng(0x5ca1e);
+    const valid = buildMp4(simpleSpec({ uniformSize: 16 }), rng).buffer;
+    expect(demuxMp4Audio(valid)).not.toBeNull();
+    const stsz = findFourcc(valid, "stsz");
+    const stsc = findFourcc(valid, "stsc");
+    const stts = findFourcc(valid, "stts");
+    const stco = findFourcc(valid, "stco");
+    const mutated = valid.slice(0);
+    const view = new DataView(mutated);
+    view.setUint32(stsz + 12, 90);
+    view.setUint32(stts + 12, 90);
+    for (let entry = 0; entry < 3; entry += 1) view.setUint32(stsc + 16 + entry * 12, 30);
+    const firstOffset = view.getUint32(stco + 12);
+    for (let entry = 0; entry < 3; entry += 1) view.setUint32(stco + 12 + entry * 4, firstOffset);
+    expect(90 * 16).toBeGreaterThan(valid.byteLength);
+    expect(demuxMp4Audio(mutated)).toBeNull();
   });
 
   test("every truncated prefix of a valid file returns null", () => {

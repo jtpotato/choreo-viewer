@@ -96,36 +96,53 @@ interface EsdsCursor {
   offset: number;
 }
 
-function readDescriptorLength(view: DataView, cursor: EsdsCursor): number {
+function readDescriptorLength(view: DataView, cursor: EsdsCursor, end: number): number | null {
   let length = 0;
   for (let index = 0; index < 4; index += 1) {
+    if (cursor.offset >= end) return null;
     const byte = view.getUint8(cursor.offset);
     cursor.offset += 1;
     length = (length << 7) | (byte & 0x7f);
-    if ((byte & 0x80) === 0) break;
+    if ((byte & 0x80) === 0) return length;
   }
-  return length;
+  return null;
 }
 
-function skipEsDescriptorHeader(view: DataView, cursor: EsdsCursor): void {
+function skipEsDescriptorHeader(view: DataView, cursor: EsdsCursor, end: number): boolean {
+  if (cursor.offset + 3 > end) return false;
   const flags = view.getUint8(cursor.offset + 2);
   cursor.offset += 3;
   if (flags & 0x80) cursor.offset += 2;
-  if (flags & 0x40) cursor.offset += 1 + view.getUint8(cursor.offset);
+  if (flags & 0x40) {
+    if (cursor.offset >= end) return false;
+    cursor.offset += 1 + view.getUint8(cursor.offset);
+  }
   if (flags & 0x20) cursor.offset += 2;
+  return cursor.offset <= end;
 }
 
 function parseEsds(view: DataView, buffer: ArrayBuffer, start: number, end: number): Uint8Array | null {
   const cursor: EsdsCursor = { offset: start + 4 };
-  while (cursor.offset < end) {
+  let limit = end;
+  while (cursor.offset < limit) {
     const tag = view.getUint8(cursor.offset);
     cursor.offset += 1;
-    const length = readDescriptorLength(view, cursor);
+    const length = readDescriptorLength(view, cursor, limit);
+    if (length === null) return null;
     const next = cursor.offset + length;
-    if (tag === 0x03) skipEsDescriptorHeader(view, cursor);
-    else if (tag === 0x04) cursor.offset += 13;
-    else if (tag === 0x05) return new Uint8Array(buffer.slice(cursor.offset, next));
-    else cursor.offset = next;
+    if (next > limit) return null;
+    if (tag === 0x03) {
+      if (!skipEsDescriptorHeader(view, cursor, next)) return null;
+      limit = next;
+    } else if (tag === 0x04) {
+      cursor.offset += 13;
+      if (cursor.offset > next) return null;
+      limit = next;
+    } else if (tag === 0x05) {
+      return new Uint8Array(buffer.slice(cursor.offset, next));
+    } else {
+      cursor.offset = next;
+    }
   }
   return null;
 }
