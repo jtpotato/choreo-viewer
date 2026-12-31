@@ -135,6 +135,11 @@ pub extern "C" fn input_capacity() -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn scale_ptr(slot: i32) -> *mut f32 {
+    unsafe { at_f32(slot_base(slot), OFF_PARAMS + 24) }
+}
+
+#[no_mangle]
 pub extern "C" fn init_slot(slot: i32, frame_size: i32, hop: i32, max_bin: i32) {
     unsafe {
         let base = slot_base(slot);
@@ -217,13 +222,14 @@ unsafe fn window_pair(
     k: usize,
     we: v128,
     wo: v128,
-) -> (v128, v128) {
+) -> (v128, v128, v128) {
     let p = inbuf.add(off + 2 * k) as *const v128;
     let a = v128_load(p);
     let b = v128_load(p.add(1));
     let even = i8x16_shuffle::<0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27>(a, b);
     let odd = i8x16_shuffle::<4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31>(a, b);
-    (f32x4_mul(even, we), f32x4_mul(odd, wo))
+    let raw = f32x4_add(f32x4_mul(even, even), f32x4_mul(odd, odd));
+    (f32x4_mul(even, we), f32x4_mul(odd, wo), raw)
 }
 
 #[inline(always)]
@@ -252,22 +258,22 @@ unsafe fn fill_group(plan: &Plan, j0: usize, frame_count: usize) {
     let off3 = frame_offset(j0, 3, frame_count, plan.hop);
     let even_window = plan.window;
     let odd_window = plan.window.add(m);
-    let mut acc0 = f32x4_splat(0.0);
-    let mut acc1 = f32x4_splat(0.0);
-    let mut acc2 = f32x4_splat(0.0);
-    let mut acc3 = f32x4_splat(0.0);
+    let mut raw0 = f32x4_splat(0.0);
+    let mut raw1 = f32x4_splat(0.0);
+    let mut raw2 = f32x4_splat(0.0);
+    let mut raw3 = f32x4_splat(0.0);
     let mut k = 0;
     while k < m {
         let we = v128_load(even_window.add(k) as *const v128);
         let wo = v128_load(odd_window.add(k) as *const v128);
-        let (e0, o0) = window_pair(plan.inbuf, off0, k, we, wo);
-        let (e1, o1) = window_pair(plan.inbuf, off1, k, we, wo);
-        let (e2, o2) = window_pair(plan.inbuf, off2, k, we, wo);
-        let (e3, o3) = window_pair(plan.inbuf, off3, k, we, wo);
-        acc0 = f32x4_add(acc0, f32x4_add(f32x4_mul(e0, e0), f32x4_mul(o0, o0)));
-        acc1 = f32x4_add(acc1, f32x4_add(f32x4_mul(e1, e1), f32x4_mul(o1, o1)));
-        acc2 = f32x4_add(acc2, f32x4_add(f32x4_mul(e2, e2), f32x4_mul(o2, o2)));
-        acc3 = f32x4_add(acc3, f32x4_add(f32x4_mul(e3, e3), f32x4_mul(o3, o3)));
+        let (e0, o0, r0) = window_pair(plan.inbuf, off0, k, we, wo);
+        let (e1, o1, r1) = window_pair(plan.inbuf, off1, k, we, wo);
+        let (e2, o2, r2) = window_pair(plan.inbuf, off2, k, we, wo);
+        let (e3, o3, r3) = window_pair(plan.inbuf, off3, k, we, wo);
+        raw0 = f32x4_add(raw0, r0);
+        raw1 = f32x4_add(raw1, r1);
+        raw2 = f32x4_add(raw2, r2);
+        raw3 = f32x4_add(raw3, r3);
         let (r0, r1, r2, r3) = transpose4(e0, e1, e2, e3);
         let dst_r = plan.zr.add(k * 4);
         v128_store(dst_r as *mut v128, r0);
@@ -284,10 +290,10 @@ unsafe fn fill_group(plan: &Plan, j0: usize, frame_count: usize) {
     }
     let inv_n = 1.0 / plan.frame_size as f32;
     let sums = [
-        horizontal_sum(acc0),
-        horizontal_sum(acc1),
-        horizontal_sum(acc2),
-        horizontal_sum(acc3),
+        horizontal_sum(raw0),
+        horizontal_sum(raw1),
+        horizontal_sum(raw2),
+        horizontal_sum(raw3),
     ];
     let mut lane = 0;
     while lane < 4 {
@@ -455,7 +461,7 @@ pub extern "C" fn process_chunk(slot: i32, frame_count: i32) {
             zi: at_f32(base, OFF_ZI),
         };
         let count = frame_count as usize;
-        let scale = 40.0 / frame_size as f32;
+        let scale = *at_f32(base, OFF_PARAMS).add(6);
         let mut j0 = 0;
         while j0 < count {
             fill_group(&plan, j0, count);

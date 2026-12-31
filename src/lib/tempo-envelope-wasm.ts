@@ -1,7 +1,12 @@
+import { LOG_GAMMA } from "./tempo-constants";
 import { ENVELOPE_KERNEL_BASE64 } from "./tempo-envelope-wasm-binary";
 
 const MAX_FRAME_SIZE = 1024;
 const CHUNK_FRAME_CAP = 1020;
+
+export function envelopeScale(frameSize: number): number {
+  return (LOG_GAMMA * 2) / frameSize;
+}
 
 export interface EnvelopeTables {
   window: Float32Array;
@@ -35,6 +40,7 @@ interface KernelExports {
   cos_ptr: (slot: number) => number;
   sin_ptr: (slot: number) => number;
   weights_ptr: (slot: number) => number;
+  scale_ptr: (slot: number) => number;
   input_capacity: () => number;
   init_slot: (slot: number, frameSize: number, hop: number, maxBin: number) => void;
   process_chunk: (slot: number, frameCount: number) => void;
@@ -48,6 +54,7 @@ interface SlotViews {
   cos: Float32Array;
   sin: Float32Array;
   weights: Float32Array;
+  scale: Float32Array;
 }
 
 const tableCache = new Map<string, EnvelopeTables>();
@@ -120,6 +127,7 @@ function createSlotViews(exports: KernelExports, slot: number): SlotViews {
     cos: new Float32Array(buffer, exports.cos_ptr(slot), MAX_FRAME_SIZE / 2 + 1),
     sin: new Float32Array(buffer, exports.sin_ptr(slot), MAX_FRAME_SIZE / 2 + 1),
     weights: new Float32Array(buffer, exports.weights_ptr(slot), MAX_FRAME_SIZE / 2 + 1),
+    scale: new Float32Array(buffer, exports.scale_ptr(slot), 1),
   };
 }
 
@@ -150,6 +158,7 @@ function createKernel(exports: KernelExports): EnvelopeKernel {
     views.cos.set(tables.cos);
     views.sin.set(tables.sin);
     views.weights.set(tables.weights);
+    views.scale[0] = envelopeScale(frameSize);
     exports.init_slot(slot, frameSize, hop, tables.maxBin);
     return {
       chunkFrames,

@@ -1,5 +1,11 @@
-import { ENVELOPE_RATE, LOG_GAMMA } from "./tempo-constants";
-import { envelopeTablesFor, getEnvelopeKernel, type EnvelopeKernelSlot } from "./tempo-envelope-wasm";
+import { ENVELOPE_RATE } from "./tempo-constants";
+import {
+  envelopeScale,
+  envelopeTablesFor,
+  getEnvelopeKernel,
+  type EnvelopeKernel,
+  type EnvelopeKernelSlot,
+} from "./tempo-envelope-wasm";
 import { createRealFft, type RealFftPlan } from "./tempo-fft";
 import { driveAsync, driveSync } from "./tempo-scheduler";
 import type { OnsetEnvelope, OnsetOptions } from "./tempo-types";
@@ -106,7 +112,7 @@ function createFallbackContext(input: ChunkInput): FallbackContext {
     hop: input.hop,
     half,
     maxBin: tables.maxBin,
-    scale: (LOG_GAMMA * 2) / input.frameSize,
+    scale: envelopeScale(input.frameSize),
     window: tables.window,
     cos: tables.cos,
     sin: tables.sin,
@@ -180,15 +186,26 @@ function* fallbackChunkGenerator(input: ChunkInput): Generator<void, void, void>
   }
 }
 
-export function* onsetEnvelopeGenerator(
-  samples: Float32Array,
-  sampleRate: number,
-  duration?: number,
-  options: OnsetOptions = {},
-): Generator<void, OnsetEnvelope, void> {
+export interface EnvelopeRunOptions {
+  duration?: number;
+  kernel?: EnvelopeKernel | null;
+  frameSize?: number;
+}
+
+interface EnvelopeRequest {
+  samples: Float32Array;
+  sampleRate: number;
+  duration?: number;
+  frameSize?: number;
+  kernel: EnvelopeKernel | null;
+  onProgress?: (fraction: number) => void;
+}
+
+function* envelopeGeneratorFor(request: EnvelopeRequest): Generator<void, OnsetEnvelope, void> {
+  const { samples, sampleRate, duration, onProgress } = request;
   const length = samples.length;
   const totalDuration = duration && duration > 0 ? duration : length / sampleRate;
-  const frameSize = frameSizeForRate(sampleRate);
+  const frameSize = request.frameSize ?? frameSizeForRate(sampleRate);
   const hop = Math.max(1, Math.round(sampleRate / ENVELOPE_RATE));
   const frameRate = sampleRate / hop;
   const totalFrames = Math.max(1, Math.ceil(totalDuration * frameRate) + 1);
@@ -202,15 +219,45 @@ export function* onsetEnvelopeGenerator(
     hop,
     frameSize,
     totalFrames,
-    onProgress: options.onProgress,
+    onProgress,
   };
-  const kernel = getEnvelopeKernel();
-  const slot = kernel ? kernel.acquire(sampleRate, frameSize, hop) : null;
+  const slot = request.kernel ? request.kernel.acquire(sampleRate, frameSize, hop) : null;
   if (slot) yield* wasmChunkGenerator(input, slot);
   else yield* fallbackChunkGenerator(input);
   const values = centerFlux(flux, frameRate);
-  options.onProgress?.(1);
+  onProgress?.(1);
   return { values, level, frameRate, duration: totalDuration };
+}
+
+export function* onsetEnvelopeGenerator(
+  samples: Float32Array,
+  sampleRate: number,
+  duration?: number,
+  options: OnsetOptions = {},
+): Generator<void, OnsetEnvelope, void> {
+  return yield* envelopeGeneratorFor({
+    samples,
+    sampleRate,
+    duration,
+    kernel: getEnvelopeKernel(),
+    onProgress: options.onProgress,
+  });
+}
+
+export function computeOnsetEnvelopeWith(
+  samples: Float32Array,
+  sampleRate: number,
+  options: EnvelopeRunOptions = {},
+): OnsetEnvelope {
+  return driveSync(
+    envelopeGeneratorFor({
+      samples,
+      sampleRate,
+      duration: options.duration,
+      frameSize: options.frameSize,
+      kernel: options.kernel === undefined ? getEnvelopeKernel() : options.kernel,
+    }),
+  );
 }
 
 export function computeOnsetEnvelope(
