@@ -34,7 +34,7 @@ const BENCH_HTML = [
   "<script>",
   "(() => {",
   "  const NativeWorker = window.Worker;",
-  "  window.__beatBenchWorkers = { spawned: 0, jobs: 0 };",
+  "  window.__beatBenchWorkers = { spawned: 0, jobs: 0, decodeJobs: 0 };",
   "  if (typeof NativeWorker !== 'function') return;",
   "  window.Worker = function (...args) {",
   "    const worker = new NativeWorker(...args);",
@@ -42,6 +42,7 @@ const BENCH_HTML = [
   "    const post = worker.postMessage.bind(worker);",
   "    worker.postMessage = (...postArgs) => {",
   "      window.__beatBenchWorkers.jobs += 1;",
+  "      if (postArgs[0] && postArgs[0].type === 'decode') window.__beatBenchWorkers.decodeJobs += 1;",
   "      return post(...postArgs);",
   "    };",
   "    return worker;",
@@ -119,7 +120,7 @@ interface BrowserPageResult {
   analyzeMs: number;
   totalMs: number;
   heapDeltaMb: number;
-  workerJobs: number;
+  workerDecodeJobs: number;
   segments: Array<{ startTime: number; bpm: number }>;
   beatCount: number;
   beatsValid: boolean;
@@ -143,7 +144,7 @@ interface BrowserRow {
   track: TrackKind;
   bpm: string;
   ok: boolean;
-  workerJobs: number;
+  workerDecodeJobs: number;
   stages: BrowserStages;
   runTotalsMs: number[];
 }
@@ -515,11 +516,11 @@ async function browserRun(page: Page, url: string, duration: number): Promise<Br
       if (!bench) throw new Error("bench bundle missing");
       const memory = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
       const heapSize = () => memory?.usedJSHeapSize ?? 0;
-      const workerStats = (globalThis as { __beatBenchWorkers?: { jobs: number; spawned: number } }).__beatBenchWorkers;
-      const workerJobs = () => workerStats?.jobs ?? 0;
+      const workerStats = (globalThis as { __beatBenchWorkers?: { jobs: number; spawned: number; decodeJobs: number } }).__beatBenchWorkers;
+      const workerDecodeJobs = () => workerStats?.decodeJobs ?? 0;
       const run = async () => {
         const heapBefore = heapSize();
-        const jobsBefore = workerJobs();
+        const jobsBefore = workerDecodeJobs();
         const started = performance.now();
         let analyzeAt = 0;
         let trackAt = 0;
@@ -534,7 +535,7 @@ async function browserRun(page: Page, url: string, duration: number): Promise<Br
         );
         const ended = performance.now();
         const heapAfter = heapSize();
-        const jobsAfter = workerJobs();
+        const jobsAfter = workerDecodeJobs();
         const beats = analysis?.beatTimes ?? [];
         const monotonic = beats.every((beat, index) => index === 0 || beat > (beats[index - 1] ?? 0));
         const first = beats[0] ?? 0;
@@ -548,7 +549,7 @@ async function browserRun(page: Page, url: string, duration: number): Promise<Br
           analyzeMs: ended - trackEnd,
           totalMs: ended - started,
           heapDeltaMb: (heapAfter - heapBefore) / 1048576,
-          workerJobs: jobsAfter - jobsBefore,
+          workerDecodeJobs: jobsAfter - jobsBefore,
           segments: analysis?.segments ?? [],
           beatCount: beats.length,
           beatsValid,
@@ -580,7 +581,7 @@ const BROWSER_HEADER = [
   "total".padStart(8),
   "pcmMB".padStart(7),
   "heapdB".padStart(7),
-  "wjobs".padStart(5),
+  "decjobs".padStart(7),
   "ok",
 ];
 
@@ -597,7 +598,7 @@ function formatBrowserRow(row: BrowserRow): string {
     s.totalMs.toFixed(1).padStart(8),
     pcmMb.toFixed(1).padStart(7),
     s.heapDeltaMb.toFixed(1).padStart(7),
-    String(row.workerJobs).padStart(5),
+    String(row.workerDecodeJobs).padStart(7),
     row.ok ? "ok" : "FAIL",
   ];
   return `  ${cells.join(" ")}`;
@@ -620,7 +621,7 @@ async function measureBrowserCase(input: BrowserCaseInput): Promise<BrowserRow> 
     track,
     bpm: describeBpm(segments),
     ok,
-    workerJobs: Math.min(...results.map((result) => result.workerJobs)),
+    workerDecodeJobs: Math.min(...results.map((result) => result.workerDecodeJobs)),
     stages: summarizeBrowserRuns(results),
     runTotalsMs: results.map((result) => result.totalMs),
   };
@@ -896,13 +897,13 @@ function evaluateThresholds(
     if (baseline) addBrowserThresholds(results, browserRows, baseline);
     const browserOk = browserRows.every((row) => row.ok);
     results.push({ name: "browser track detection", measured: browserOk ? "all ok" : "failed", ratio: "-", target: "all ok", ok: browserOk });
-    const minJobs = Math.min(...browserRows.map((row) => row.workerJobs));
+    const minDecodeJobs = Math.min(...browserRows.map((row) => row.workerDecodeJobs));
     results.push({
       name: "browser worker decode jobs",
-      measured: `${minJobs} jobs`,
+      measured: `${minDecodeJobs} jobs`,
       ratio: "-",
       target: ">= 1 job",
-      ok: minJobs >= 1,
+      ok: minDecodeJobs >= 1,
     });
   }
   return results;
