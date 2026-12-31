@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import type { SimMedia } from "../sim/harness/types";
 
@@ -82,12 +82,19 @@ function isCached(file: string): boolean {
 
 function generate(spec: MediaSpec, ffmpeg: string): void {
   const target = path.join(MEDIA_DIR, spec.file);
-  const result = Bun.spawnSync([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", ...spec.inputs, ...ENCODE_ARGS, target], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  if (result.exitCode !== 0) {
-    throw new Error(`ffmpeg failed generating ${spec.file}: ${result.stderr.toString().trim()}`);
+  const temp = path.join(MEDIA_DIR, `.tmp-${process.pid}-${crypto.randomUUID()}-${spec.file}`);
+  try {
+    const result = Bun.spawnSync([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", ...spec.inputs, ...ENCODE_ARGS, temp], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (result.exitCode !== 0) {
+      throw new Error(`ffmpeg failed generating ${spec.file}: ${result.stderr.toString().trim()}`);
+    }
+    renameSync(temp, target);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
   }
 }
 
