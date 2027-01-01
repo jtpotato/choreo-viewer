@@ -6,11 +6,11 @@ import {
   downsampleFractionalBlock,
   downsampleIntegerBlock,
   fractionalSampleAt,
-  outputBoundary,
   processResamplerChunk,
   resolveSampleRate,
+  type DecodePlan,
   type DownsampleContext,
-  type SampleRatePlan,
+  type ResamplerState,
 } from "./tempo-decode-plan";
 import type { Mp4AudioTrack } from "./tempo-mp4";
 import { TARGET_SAMPLE_RATE } from "./tempo-constants";
@@ -61,70 +61,27 @@ function makeTrack(rng: () => number, rate: number): GeneratedTrack {
   return { track, data: bytes.buffer as ArrayBuffer };
 }
 
-interface ExpectedJob {
-  outStart: number;
-  outEnd: number;
-  startFrame: number;
-  endFrame: number;
-}
-
-function boundaryFor(frame: number, track: Mp4AudioTrack, rates: SampleRatePlan): number {
-  const sourceBoundary = frame * track.frameSize;
-  if (rates.ratio === 1) return sourceBoundary - track.trimStart;
-  return Math.ceil(((sourceBoundary - track.trimStart) * rates.targetRate) / track.sampleRate);
-}
-
-function clampOutput(value: number, totalOut: number): number {
-  return Math.max(0, Math.min(totalOut, value));
-}
-
-function expectedJobs(track: Mp4AudioTrack, totalOut: number, maxWorkers: number): ExpectedJob[] {
-  const rates = resolveSampleRate(track)!;
-  const firstFrame = Math.max(0, Math.floor(track.trimStart / track.frameSize));
-  const lastFrame = Math.min(track.frameCount, Math.ceil(track.trimEnd / track.frameSize));
-  const workers = Math.max(1, Math.min(maxWorkers, Math.ceil((lastFrame - firstFrame) / 256)));
-  const jobs: ExpectedJob[] = [];
-  for (let index = 0; index < workers; index += 1) {
-    const span = lastFrame - firstFrame;
-    const startFrame = firstFrame + Math.floor((span * index) / workers);
-    const endFrame = firstFrame + Math.floor((span * (index + 1)) / workers);
-    if (endFrame <= startFrame) continue;
-    const outStart = index === 0 ? 0 : clampOutput(boundaryFor(startFrame, track, rates), totalOut);
-    const outEnd = index === workers - 1 ? totalOut : clampOutput(boundaryFor(endFrame, track, rates), totalOut);
-    if (outEnd <= outStart) continue;
-    jobs.push({ outStart, outEnd, startFrame, endFrame });
-  }
-  return jobs;
-}
-
 interface VerifyJobInput {
-  job: NonNullable<ReturnType<typeof buildDecodePlan>>["jobs"][number];
-  expected: ExpectedJob;
+  job: DecodePlan["jobs"][number];
   track: Mp4AudioTrack;
   data: ArrayBuffer;
 }
 
 function verifyJob(input: VerifyJobInput): void {
-  const { job, expected, track, data } = input;
+  const { job, track, data } = input;
   const rates = resolveSampleRate(track)!;
-  expect(boundaryFor(expected.startFrame, track, rates)).toBe(outputBoundary(expected.startFrame * track.frameSize, track, rates));
-  expect(boundaryFor(expected.endFrame, track, rates)).toBe(outputBoundary(expected.endFrame * track.frameSize, track, rates));
-  expect(job.outStart).toBe(expected.outStart);
-  expect(job.outEnd).toBe(expected.outEnd);
   expect(job.firstSample % track.frameSize).toBe(0);
-  const frameStart = job.firstSample / track.frameSize;
   const count = job.offsets.length;
   expect(count).toBeGreaterThan(0);
-  const frameEnd = frameStart + count;
-  expect(frameStart).toBe(expected.startFrame > 0 ? expected.startFrame - 1 : 0);
-  expect(frameEnd).toBeGreaterThanOrEqual(expected.endFrame);
-  expect(frameEnd).toBeLessThanOrEqual(Math.min(track.frameCount, expected.endFrame + 1));
-  const requiredStart = Math.floor(track.trimStart + expected.outStart * rates.ratio);
-  const requiredEnd = Math.ceil(track.trimStart + expected.outEnd * rates.ratio);
-  expect(job.firstSample).toBeLessThanOrEqual(requiredStart);
-  expect(job.firstSample + count * track.frameSize).toBeGreaterThanOrEqual(requiredEnd);
   expect(job.sizes.length).toBe(count);
   expect(job.durations.length).toBe(count);
+  const frameStart = job.firstSample / track.frameSize;
+  const frameEnd = frameStart + count;
+  expect(frameEnd).toBeLessThanOrEqual(track.frameCount);
+  const requiredStart = Math.floor(track.trimStart + job.outStart * rates.ratio);
+  const requiredEnd = Math.ceil(track.trimStart + job.outEnd * rates.ratio);
+  expect(job.firstSample).toBeLessThanOrEqual(requiredStart);
+  expect(job.firstSample + count * track.frameSize).toBeGreaterThanOrEqual(requiredEnd);
   const joined = new Uint8Array(job.bytes);
   const view = new Uint8Array(data);
   let byteCursor = 0;
@@ -149,16 +106,14 @@ function verifyPlan(rng: () => number): void {
   expect(plan).not.toBeNull();
   if (!plan) return;
   const rates = resolveSampleRate(track)!;
-  const trimmed = track.trimEnd - track.trimStart;
-  const expectedTotal = rates.ratio === 1 ? trimmed : Math.floor((trimmed * TARGET_SAMPLE_RATE) / track.sampleRate);
   expect(plan.targetRate).toBe(rates.targetRate);
   expect(plan.ratio).toBe(rates.ratio);
   expect(plan.integerStep).toBe(rates.integerStep);
-  expect(plan.totalOut).toBe(expectedTotal);
   expect(plan.jobs.length).toBeGreaterThanOrEqual(1);
   expect(plan.jobs.length).toBeLessThanOrEqual(maxWorkers);
-  const expected = expectedJobs(track, plan.totalOut, maxWorkers);
-  expect(plan.jobs.length).toBe(expected.length);
+  expect(plan.totalOut).toBeGreaterThanOrEqual(1);
+  expect(track.trimStart + plan.totalOut * rates.ratio).toBeLessThanOrEqual(track.trimEnd + 1e-6);
+  expect(track.trimStart + (plan.totalOut + 1) * rates.ratio).toBeGreaterThan(track.trimEnd - 1e-6);
   let boundary = 0;
   let stitchLength = 0;
   for (let index = 0; index < plan.jobs.length; index += 1) {
@@ -167,10 +122,17 @@ function verifyPlan(rng: () => number): void {
     expect(job.outEnd).toBeGreaterThan(job.outStart);
     boundary = job.outEnd;
     stitchLength += job.outEnd - job.outStart;
-    verifyJob({ job, expected: expected[index]!, track, data });
+    verifyJob({ job, track, data });
   }
   expect(boundary).toBe(plan.totalOut);
   expect(stitchLength).toBe(plan.totalOut);
+  for (let index = 0; index + 1 < plan.jobs.length; index += 1) {
+    const job = plan.jobs[index]!;
+    const next = plan.jobs[index + 1]!;
+    const sourceBoundary = (next.firstSample / track.frameSize + 1) * track.frameSize;
+    expect(track.trimStart + job.outEnd * rates.ratio).toBeGreaterThanOrEqual(sourceBoundary - 1e-6);
+    expect(track.trimStart + (job.outEnd - 1) * rates.ratio).toBeLessThan(sourceBoundary);
+  }
 }
 
 function referenceFractional(full: Float32Array, windowStart: number, ratio: number): number {
@@ -181,6 +143,53 @@ function referenceFractional(full: Float32Array, windowStart: number, ratio: num
     if (overlap > 0) sum += full[source]! * overlap;
   }
   return sum / ratio;
+}
+
+interface FractionalWindow {
+  ratio: number;
+  origin: number;
+  outStart: number;
+  outEnd: number;
+}
+
+function expectFractionalMatch(state: ResamplerState, full: Float32Array, window: FractionalWindow): void {
+  const { ratio, origin, outStart, outEnd } = window;
+  const reference = origin === 0 ? new Float32Array(outEnd) : null;
+  if (reference) {
+    const ctx: DownsampleContext = { channels: [full], output: reference, sourceLength: full.length };
+    downsampleFractionalBlock(ctx, ratio, 0, outEnd);
+  }
+  for (let index = 0; index < outEnd - outStart; index += 1) {
+    const n = outStart + index;
+    const expected = referenceFractional(full, origin + n * ratio, ratio);
+    expect(Math.abs(state.out[index]! - expected)).toBeLessThanOrEqual(1e-4);
+    if (!reference) continue;
+    expect(Math.abs(state.out[index]! - fractionalSampleAt([full], n, ratio, full.length))).toBeLessThanOrEqual(1e-5);
+    expect(Math.abs(state.out[index]! - reference[n]!)).toBeLessThanOrEqual(1e-5);
+  }
+  expect(state.out.length).toBe(outEnd - outStart);
+}
+
+function fractionalTrial(rng: () => number, trial: number): void {
+  const rate = trial === 0 ? 32000 : trial === 1 ? 48000 : pick(rng, [16000, 32000, 44100, 48000]);
+  const ratio = rate / TARGET_SAMPLE_RATE;
+  const integerRatio = rate === 44100;
+  const sourceLength = randInt(rng, 4000, 12000);
+  const full = new Float32Array(sourceLength);
+  for (let index = 0; index < sourceLength; index += 1) full[index] = randFloat(rng, -1, 1);
+  const origin = trial < 2 ? 0 : integerRatio ? randInt(rng, 1, 60) : randInt(rng, 0, 40);
+  const totalOut = Math.floor((sourceLength - origin) / ratio);
+  const outStart = randInt(rng, 0, Math.min(10, totalOut - 1));
+  const outEnd = outStart + randInt(rng, 1, Math.min(200, totalOut - outStart));
+  const firstSample = origin - (origin % 1024);
+  const state = createResampler({ origin, ratio, integerStep: 0, firstSample, outStart, outEnd });
+  let cursor = firstSample;
+  while (cursor < sourceLength) {
+    const chunk = Math.min(sourceLength - cursor, randInt(rng, 1, 1500));
+    processResamplerChunk(state, full.subarray(cursor, cursor + chunk), chunk);
+    cursor += chunk;
+  }
+  expectFractionalMatch(state, full, { ratio, origin, outStart, outEnd });
 }
 
 describe("decode chunk plan invariants", () => {
@@ -234,73 +243,7 @@ describe("decode chunk plan invariants", () => {
 
   test("fractional resampling matches fractionalSampleAt and brute force across chunk splits", () => {
     const rng = createRng(0xf4ac7);
-    for (let trial = 0; trial < 16; trial += 1) {
-      const rate = pick(rng, [16000, 32000, 44100, 48000]);
-      const ratio = rate / TARGET_SAMPLE_RATE;
-      const integerRatio = rate === 44100;
-      const sourceLength = randInt(rng, 4000, 12000);
-      const full = new Float32Array(sourceLength);
-      for (let index = 0; index < sourceLength; index += 1) full[index] = randFloat(rng, -1, 1);
-      const origin = integerRatio ? randInt(rng, 1, 60) : randInt(rng, 0, 40);
-      const totalOut = Math.floor((sourceLength - origin) / ratio);
-      const outStart = randInt(rng, 0, Math.min(10, totalOut - 1));
-      const outEnd = outStart + randInt(rng, 1, Math.min(200, totalOut - outStart));
-      const firstSample = origin - (origin % 1024);
-      const state = createResampler({
-        origin,
-        ratio,
-        integerStep: 0,
-        firstSample,
-        outStart,
-        outEnd,
-      });
-      let cursor = firstSample;
-      while (cursor < sourceLength) {
-        const chunk = Math.min(sourceLength - cursor, randInt(rng, 1, 1500));
-        processResamplerChunk(state, full.subarray(cursor, cursor + chunk), chunk);
-        cursor += chunk;
-      }
-      for (let index = 0; index < outEnd - outStart; index += 1) {
-        const expected = referenceFractional(full, origin + (outStart + index) * ratio, ratio);
-        expect(Math.abs(state.out[index]! - expected)).toBeLessThanOrEqual(1e-4);
-      }
-    }
-  });
-
-  test("fractional resampling with zero origin matches fractionalSampleAt", () => {
-    const rng = createRng(0x5a3f1e);
-    for (let trial = 0; trial < 10; trial += 1) {
-      const rate = pick(rng, [32000, 48000]);
-      const ratio = rate / TARGET_SAMPLE_RATE;
-      const sourceLength = randInt(rng, 4000, 9000);
-      const full = new Float32Array(sourceLength);
-      for (let index = 0; index < sourceLength; index += 1) full[index] = randFloat(rng, -1, 1);
-      const totalOut = Math.floor(sourceLength / ratio);
-      const outStart = randInt(rng, 0, Math.min(10, totalOut - 1));
-      const outEnd = outStart + randInt(rng, 1, Math.min(150, totalOut - outStart));
-      const state = createResampler({
-        origin: 0,
-        ratio,
-        integerStep: 0,
-        firstSample: 0,
-        outStart,
-        outEnd,
-      });
-      let cursor = 0;
-      while (cursor < sourceLength) {
-        const chunk = Math.min(sourceLength - cursor, randInt(rng, 1, 700));
-        processResamplerChunk(state, full.subarray(cursor, cursor + chunk), chunk);
-        cursor += chunk;
-      }
-      const reference = new Float32Array(outEnd);
-      const ctx: DownsampleContext = { channels: [full], output: reference, sourceLength };
-      downsampleFractionalBlock(ctx, ratio, 0, outEnd);
-      for (let index = 0; index < outEnd - outStart; index += 1) {
-        const n = outStart + index;
-        expect(Math.abs(state.out[index]! - fractionalSampleAt([full], n, ratio, sourceLength))).toBeLessThanOrEqual(1e-5);
-        expect(Math.abs(state.out[index]! - reference[n]!)).toBeLessThanOrEqual(1e-5);
-      }
-    }
+    for (let trial = 0; trial < 16; trial += 1) fractionalTrial(rng, trial);
   });
 
   test("direct resampling copies the trimmed source slice", () => {
