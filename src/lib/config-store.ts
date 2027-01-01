@@ -1,3 +1,4 @@
+import { resolveStorage } from "./storage";
 import { normalizeTempoMap } from "./tempo-map";
 import { DEFAULT_CONFIG, type PracticeConfig, type SavedLoop } from "./types";
 
@@ -6,16 +7,8 @@ export interface ConfigStorage {
   setItem(key: string, value: string): void;
 }
 
-function resolveStorage(): ConfigStorage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
-}
-
 export function loadConfig(key: string, legacyKey?: string, storage?: ConfigStorage | null): PracticeConfig {
-  const target = storage === undefined ? resolveStorage() : storage;
+  const target = resolveStorage(storage);
   if (!target) return freshDefault();
   try {
     const saved = target.getItem(key) ?? (legacyKey ? target.getItem(legacyKey) : null);
@@ -69,7 +62,7 @@ function numericTimes(value: unknown): number[] {
 }
 
 export function saveConfig(key: string, config: PracticeConfig, storage?: ConfigStorage | null): void {
-  const target = storage === undefined ? resolveStorage() : storage;
+  const target = resolveStorage(storage);
   if (!target) return;
   try {
     target.setItem(key, JSON.stringify(config));
