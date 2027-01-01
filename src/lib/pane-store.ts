@@ -1,3 +1,5 @@
+import { resolveStorage } from "./storage";
+
 export const PANE_IDS = ["tempo", "lyrics", "loop", "sections"] as const;
 
 export type PaneId = (typeof PANE_IDS)[number];
@@ -13,14 +15,6 @@ export interface PaneStorage {
 
 export const PANE_STATE_KEY = "choreo:panes";
 
-function resolveStorage(): PaneStorage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
-}
-
 function isPaneId(value: string): value is PaneId {
   return (PANE_IDS as readonly string[]).includes(value);
 }
@@ -35,7 +29,7 @@ export function defaultPaneState(hasSavedSections: boolean): PaneState {
 }
 
 export function loadPanePrefs(storage?: PaneStorage | null): PanePrefs {
-  const target = storage === undefined ? resolveStorage() : storage;
+  const target = resolveStorage(storage);
   if (!target) return {};
   try {
     const raw = target.getItem(PANE_STATE_KEY);
@@ -53,7 +47,7 @@ export function loadPanePrefs(storage?: PaneStorage | null): PanePrefs {
 }
 
 export function savePanePrefs(prefs: PanePrefs, storage?: PaneStorage | null): void {
-  const target = storage === undefined ? resolveStorage() : storage;
+  const target = resolveStorage(storage);
   if (!target) return;
   try {
     const clean: PanePrefs = {};

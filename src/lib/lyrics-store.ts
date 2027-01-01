@@ -1,4 +1,5 @@
 import type { SongCandidate } from "./lyrics-types";
+import { resolveStorage } from "./storage";
 
 export interface LyricsStorage {
   getItem(key: string): string | null;
@@ -8,14 +9,6 @@ export interface LyricsStorage {
 
 export function lyricsStorageKey(videoKey: string): string {
   return `${videoKey}:lyrics`;
-}
-
-function resolveStorage(): LyricsStorage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
 }
 
 function isSongCandidate(value: unknown): value is SongCandidate {
@@ -34,7 +27,7 @@ function isSongCandidate(value: unknown): value is SongCandidate {
 }
 
 export function loadSavedSong(videoKey: string, storage?: LyricsStorage | null): SongCandidate | null {
-  const target = storage === undefined ? resolveStorage() : storage;
+  const target = resolveStorage(storage);
   if (!target) return null;
   try {
     const raw = target.getItem(lyricsStorageKey(videoKey));
@@ -47,7 +40,7 @@ export function loadSavedSong(videoKey: string, storage?: LyricsStorage | null):
 }
 
 export function saveSavedSong(videoKey: string, song: SongCandidate, storage?: LyricsStorage | null): void {
-  const target = storage === undefined ? resolveStorage() : storage;
+  const target = resolveStorage(storage);
   if (!target) return;
   try {
     target.setItem(lyricsStorageKey(videoKey), JSON.stringify(song));
@@ -57,7 +50,7 @@ export function saveSavedSong(videoKey: string, song: SongCandidate, storage?: L
 }
 
 export function clearSavedSong(videoKey: string, storage?: LyricsStorage | null): void {
-  const target = storage === undefined ? resolveStorage() : storage;
+  const target = resolveStorage(storage);
   if (!target) return;
   try {
     target.removeItem(lyricsStorageKey(videoKey));
