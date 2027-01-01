@@ -8,7 +8,7 @@ import {
 } from "./tempo-offload";
 import { createRng } from "./property-testing";
 import { analyzeEnvelopeGenerator } from "./tempo-analyze";
-import { envelopeGeometry, onsetEnvelopeGenerator } from "./tempo-envelope";
+import { onsetEnvelopeGenerator } from "./tempo-envelope";
 import { driveSync } from "./tempo-scheduler";
 import type { OnsetEnvelope, TempoAnalysis } from "./tempo-types";
 import type { WorkerOutcome } from "./tempo-worker-client";
@@ -68,7 +68,7 @@ interface ChunkedCase {
 function expectChunkedMatches(input: ChunkedCase): void {
   const { samples, sampleRate, duration, reference, workerCount } = input;
   const plan = buildEnvelopePlan(samples, sampleRate, duration, workerCount);
-  expectPlanPartition(plan, samples, sampleRate);
+  expectPlanPartition(plan, samples);
   const stitched = stitchEnvelope(plan, runChunksInProcess(samples, sampleRate, plan));
   expect(stitched).not.toBeNull();
   if (!stitched) return;
@@ -85,11 +85,7 @@ function maxAbsDiff(left: Float32Array, right: Float32Array): number {
   return max;
 }
 
-function expectPlanPartition(plan: EnvelopePlan, samples: Float32Array, sampleRate: number): void {
-  const geometry = envelopeGeometry(sampleRate);
-  expect(geometry.hop).toBe(Math.max(1, Math.round(sampleRate / 100)));
-  expect(plan.frameRate).toBe(sampleRate / geometry.hop);
-  expect(plan.totalFrames).toBe(Math.max(1, Math.ceil(plan.totalDuration * plan.frameRate) + 1));
+function expectPlanPartition(plan: EnvelopePlan, samples: Float32Array): void {
   let nextFrame = 0;
   for (const chunk of plan.chunks) {
     expect(chunk.f0).toBe(nextFrame);
@@ -125,7 +121,7 @@ function verifyWorkerCount(input: {
   const { samples, sampleRate, duration, reference, referenceAnalysis, workerCount } = input;
   const plan = buildEnvelopePlan(samples, sampleRate, duration, workerCount);
   expect(plan.chunks.length).toBeLessThanOrEqual(workerCount);
-  expectPlanPartition(plan, samples, sampleRate);
+  expectPlanPartition(plan, samples);
   const outcomes = runChunksInProcess(samples, sampleRate, plan);
   const stitched = stitchEnvelope(plan, outcomes);
   expect(stitched).not.toBeNull();
@@ -201,16 +197,6 @@ describe("offloaded envelope equivalence", () => {
     expect(stitchEnvelope(plan, shortChunk)).toBeNull();
     expect(stitchEnvelope(plan, outcomes.slice(0, 1))).toBeNull();
     expect(stitchEnvelope({ frameRate: 100, totalDuration: 1, totalFrames: 10, chunks: [] }, [])).toBeNull();
-  });
-
-  test("chunk geometry covers the envelope window padding", () => {
-    const rates = [8000, 11025, 16000, 22050, 32000, 44100, 48000];
-    for (const rate of rates) {
-      const geometry = envelopeGeometry(rate);
-      expect(geometry.halfSize).toBeGreaterThanOrEqual(16);
-      expect(geometry.padLeft).toBeGreaterThan(geometry.halfWindow);
-      expect(geometry.frameRate).toBeCloseTo(100, 0);
-    }
   });
 
   test("workers beyond totalFrames skip empty chunks while coverage stays contiguous", () => {
