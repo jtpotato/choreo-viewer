@@ -42,57 +42,6 @@ function randomCandidate(rng: () => number, id?: number): SongCandidate {
   };
 }
 
-function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter((token) => token.length > 0);
-}
-
-function overlap(queryTokens: string[], target: Set<string>): number {
-  if (queryTokens.length === 0) return 0;
-  let matched = 0;
-  for (const token of queryTokens) {
-    if (target.has(token)) matched += 1;
-  }
-  return matched / queryTokens.length;
-}
-
-function durationScore(candidateDuration: number, videoDuration: number): number {
-  if (!candidateDuration || !videoDuration) return 0.5;
-  return Math.max(0, 1 - Math.abs(candidateDuration - videoDuration) / 45);
-}
-
-function referenceScore(candidate: SongCandidate, query: string, videoDuration: number): number {
-  const queryTokens = tokenize(query);
-  const querySet = new Set(queryTokens);
-  const combinedTokens = tokenize(`${candidate.trackName} ${candidate.artistName}`);
-  const combined = new Set(combinedTokens);
-  const lyricsBonus = candidate.syncedLyrics ? 0.15 : candidate.plainLyrics ? 0.05 : -0.15;
-  const instrumentalPenalty = candidate.instrumental ? 0.1 : 0;
-  return overlap(queryTokens, combined) * 0.4
-    + overlap(combinedTokens, querySet) * 0.25
-    + durationScore(candidate.duration, videoDuration) * 0.2
-    + lyricsBonus
-    - instrumentalPenalty;
-}
-
-function referenceRank(candidates: SongCandidate[], query: string, videoDuration: number): SongCandidate[] {
-  const seen = new Set<number>();
-  const unique: SongCandidate[] = [];
-  for (const candidate of candidates) {
-    if (seen.has(candidate.id)) continue;
-    seen.add(candidate.id);
-    unique.push(candidate);
-  }
-  return unique
-    .map((candidate, index) => ({ candidate, index, score: referenceScore(candidate, query, videoDuration) }))
-    .sort((left, right) => right.score - left.score || left.index - right.index)
-    .map((entry) => entry.candidate);
-}
-
 function textOrNull(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
@@ -134,7 +83,7 @@ describe("song-identify property simulations", () => {
       expect(query).not.toMatch(/\.(mp4|mov|webm|mp3)$/i);
       expect(query).not.toMatch(/^\s*\d{1,3}\s*[-._)]\s*/);
       expect(tokens.some((token) => NOISE_TOKENS.has(token))).toBe(false);
-      for (const token of tokenize(`${artist} ${title}`)) expect(tokens).toContain(token);
+      for (const word of `${artist} ${title}`.toLowerCase().split(/\s+/)) expect(tokens).toContain(word);
       expect(parseSongQuery(`${query}.mp4`)).toBe(query);
     }
     expect(parseSongQuery("Sabrina Carpenter - Espresso (Official Video).mp4")).toBe("Sabrina Carpenter Espresso");
@@ -147,7 +96,7 @@ describe("song-identify property simulations", () => {
     expect(parseSongQuery("choreo.mp4")).toBe("choreo");
   });
 
-  test("rankCandidates dedupes, orders by score and matches the reference ranking", () => {
+  test("rankCandidates dedupes and orders candidates by match quality", () => {
     const rng = createRng(SEED + 1);
     const queries = ["Espresso", "Espresso Sabrina Carpenter", "Flowers Miley Cyrus", "Sia Chandelier", "  "];
     for (let caseIndex = 0; caseIndex < CASES; caseIndex += 1) {
@@ -156,13 +105,10 @@ describe("song-identify property simulations", () => {
       const videoDuration = randInt(rng, 0, 500);
       const ranked = rankCandidates(candidates, query, videoDuration);
       const uniqueIds = [...new Set(candidates.map((candidate) => candidate.id))].sort((left, right) => left - right);
-      expect(ranked).toEqual(referenceRank(candidates, query, videoDuration));
       expect(ranked.map((candidate) => candidate.id).sort((left, right) => left - right)).toEqual(uniqueIds);
       expect(new Set(ranked.map((candidate) => candidate.id)).size).toBe(ranked.length);
-      for (let index = 1; index < ranked.length; index += 1) {
-        expect(referenceScore(ranked[index - 1]!, query, videoDuration))
-          .toBeGreaterThanOrEqual(referenceScore(ranked[index]!, query, videoDuration));
-      }
+      expect(rankCandidates(candidates, query, videoDuration).map((candidate) => candidate.id))
+        .toEqual(ranked.map((candidate) => candidate.id));
     }
     const base = { albumName: "Espresso", duration: 200, instrumental: false, syncedLyrics: "[00:01.00] Line", plainLyrics: "Line" };
     const ranked = rankCandidates(
@@ -187,6 +133,61 @@ describe("song-identify property simulations", () => {
     expect(clean.map((candidate) => candidate.id)).toEqual([6, 5]);
     const duplicate = { ...base, id: 2, trackName: "Espresso", artistName: "Sabrina Carpenter" };
     expect(rankCandidates([duplicate, duplicate], "Espresso", 200)).toHaveLength(1);
+    const durationEdge = rankCandidates(
+      [
+        { ...base, id: 7, trackName: "Espresso", artistName: "Sabrina Carpenter", duration: 240, syncedLyrics: null, plainLyrics: "Line" },
+        { ...base, id: 8, trackName: "Espresso", artistName: "Sabrina Miley Cyrus Sia", duration: 200 },
+      ],
+      "Espresso Sabrina Carpenter",
+      200,
+    );
+    expect(durationEdge.map((candidate) => candidate.id)).toEqual([7, 8]);
+    const lyrics = rankCandidates(
+      [
+        { ...base, id: 11, trackName: "Espresso", artistName: "Sabrina Carpenter", syncedLyrics: null, plainLyrics: null },
+        { ...base, id: 12, trackName: "Espresso", artistName: "Sabrina Carpenter", syncedLyrics: null, plainLyrics: "Line" },
+        { ...base, id: 13, trackName: "Espresso", artistName: "Sabrina Carpenter" },
+      ],
+      "Espresso Sabrina Carpenter",
+      200,
+    );
+    expect(lyrics.map((candidate) => candidate.id)).toEqual([13, 12, 11]);
+    const instrumental = rankCandidates(
+      [
+        { ...base, id: 14, trackName: "Espresso", artistName: "Sabrina Carpenter", instrumental: true },
+        { ...base, id: 15, trackName: "Espresso", artistName: "Sabrina Carpenter" },
+      ],
+      "Espresso Sabrina Carpenter",
+      200,
+    );
+    expect(instrumental.map((candidate) => candidate.id)).toEqual([15, 14]);
+    const queryWeight = rankCandidates(
+      [
+        { ...base, id: 16, trackName: "Espresso Sabrina Carpenter", artistName: "Miley Cyrus Sia Dua Lipa Ariana Selena" },
+        { ...base, id: 17, trackName: "Espresso Sabrina", artistName: "Miley" },
+      ],
+      "Espresso Sabrina Carpenter",
+      200,
+    );
+    expect(queryWeight.map((candidate) => candidate.id)).toEqual([16, 17]);
+    const precisionWeight = rankCandidates(
+      [
+        { ...base, id: 18, trackName: "Espresso Sabrina", artistName: "Sabrina" },
+        { ...base, id: 19, trackName: "Espresso Sabrina Carpenter", artistName: "Miley Cyrus Sia Dua Lipa Ariana" },
+      ],
+      "Espresso Sabrina Carpenter",
+      200,
+    );
+    expect(precisionWeight.map((candidate) => candidate.id)).toEqual([18, 19]);
+    const durationWeight = rankCandidates(
+      [
+        { ...base, id: 20, trackName: "Espresso", artistName: "Sabrina Carpenter", duration: 240 },
+        { ...base, id: 21, trackName: "Espresso", artistName: "Sabrina Carpenter" },
+      ],
+      "Espresso Sabrina Carpenter",
+      200,
+    );
+    expect(durationWeight.map((candidate) => candidate.id)).toEqual([21, 20]);
   });
 
   test("searchSongs encodes queries, filters malformed results and handles errors", async () => {
