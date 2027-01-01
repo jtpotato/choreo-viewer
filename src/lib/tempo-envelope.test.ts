@@ -28,6 +28,7 @@ interface SyntheticSignal {
   label: string;
   samples: Float32Array;
   duration: number;
+  expectAnalysis: boolean;
 }
 
 interface KernelFrameConfig {
@@ -85,11 +86,12 @@ function buildSignals(sampleRate: number, rng: () => number): SyntheticSignal[] 
   const seconds = 4;
   const bpm = randInt(rng, 70, 160);
   return [
-    { label: "kicks", samples: kickTrack(sampleRate, seconds, 120, 0.8), duration: seconds },
-    { label: "random-kicks", samples: kickTrack(sampleRate, seconds, bpm, randFloat(rng, 0.2, 1)), duration: seconds },
-    { label: "noise", samples: noiseTrack(sampleRate, seconds, rng), duration: seconds },
-    { label: "tone", samples: toneTrack(sampleRate, seconds, 440, 0.3), duration: seconds },
-    { label: "silence", samples: new Float32Array(Math.round(sampleRate * seconds)), duration: seconds },
+    { label: "kicks", samples: kickTrack(sampleRate, seconds, 120, 0.8), duration: seconds, expectAnalysis: true },
+    { label: "random-kicks", samples: kickTrack(sampleRate, seconds, bpm, randFloat(rng, 0.2, 1)), duration: seconds, expectAnalysis: true },
+    { label: "quiet-kicks", samples: kickTrack(sampleRate, 20, 120, 0.0003), duration: 20, expectAnalysis: true },
+    { label: "noise", samples: noiseTrack(sampleRate, seconds, rng), duration: seconds, expectAnalysis: false },
+    { label: "tone", samples: toneTrack(sampleRate, seconds, 440, 0.3), duration: seconds, expectAnalysis: false },
+    { label: "silence", samples: new Float32Array(Math.round(sampleRate * seconds)), duration: seconds, expectAnalysis: false },
   ];
 }
 
@@ -109,9 +111,18 @@ function assertArrayClose(actual: Float32Array, expected: Float32Array, atol: nu
   expect(worst).toBeLessThanOrEqual(0);
 }
 
-function assertSameAnalysis(wasm: ReturnType<typeof computeOnsetEnvelopeWith>, fallback: ReturnType<typeof computeOnsetEnvelopeWith>, duration: number): void {
+function assertSameAnalysis(
+  wasm: ReturnType<typeof computeOnsetEnvelopeWith>,
+  fallback: ReturnType<typeof computeOnsetEnvelopeWith>,
+  duration: number,
+  expectAnalysis: boolean,
+): void {
   const wasmAnalysis = analyzeEnvelope(wasm, duration);
   const fallbackAnalysis = analyzeEnvelope(fallback, duration);
+  if (expectAnalysis) {
+    expect(wasmAnalysis).not.toBeNull();
+    expect(fallbackAnalysis).not.toBeNull();
+  }
   expect(wasmAnalysis === null).toBe(fallbackAnalysis === null);
   if (!wasmAnalysis || !fallbackAnalysis) return;
   expect(wasmAnalysis.segments).toEqual(fallbackAnalysis.segments);
@@ -119,14 +130,44 @@ function assertSameAnalysis(wasm: ReturnType<typeof computeOnsetEnvelopeWith>, f
   expect(wasmAnalysis.firstSignalAt).toBe(fallbackAnalysis.firstSignalAt);
 }
 
-function assertPathsAgree(samples: Float32Array, sampleRate: number, duration: number, frameSize?: number): void {
+interface AgreementOptions {
+  frameSize?: number;
+  expectAnalysis?: boolean;
+}
+
+function peakMagnitude(values: Float32Array): number {
+  let peak = 0;
+  for (let index = 0; index < values.length; index += 1) {
+    const magnitude = Math.abs(values[index] ?? 0);
+    if (magnitude > peak) peak = magnitude;
+  }
+  return peak;
+}
+
+function assertPathsAgree(
+  samples: Float32Array,
+  sampleRate: number,
+  duration: number,
+  options: AgreementOptions = {},
+): void {
+  const { frameSize, expectAnalysis = false } = options;
   const kernel = getEnvelopeKernel();
   expect(kernel).not.toBeNull();
   const wasm = computeOnsetEnvelopeWith(samples, sampleRate, { kernel, duration, frameSize });
   const fallback = computeOnsetEnvelopeWith(samples, sampleRate, { kernel: null, duration, frameSize });
+  const signalPeak = peakMagnitude(samples);
+  const fluxPeak = Math.max(...wasm.values);
+  const levelPeak = Math.max(...wasm.level);
+  if (signalPeak > 0) {
+    expect(fluxPeak).toBeGreaterThan(0);
+    expect(levelPeak).toBeGreaterThan(0);
+  } else {
+    expect(fluxPeak).toBe(0);
+    expect(levelPeak).toBe(0);
+  }
   assertArrayClose(wasm.values, fallback.values, FLUX_ATOL, FLUX_RTOL);
   assertArrayClose(wasm.level, fallback.level, LEVEL_ATOL, LEVEL_RTOL);
-  assertSameAnalysis(wasm, fallback, duration);
+  assertSameAnalysis(wasm, fallback, duration, expectAnalysis);
 }
 
 function hannValue(index: number, frameSize: number): number {
@@ -231,29 +272,13 @@ describe("onset envelope invariants", () => {
     const rng = createRng(0x5eed);
     for (const sampleRate of SAMPLE_RATES) {
       for (const signal of buildSignals(sampleRate, rng)) {
-        assertPathsAgree(signal.samples, sampleRate, signal.duration);
+        assertPathsAgree(signal.samples, sampleRate, signal.duration, { expectAnalysis: signal.expectAnalysis });
       }
     }
     const samples = kickTrack(11025, 4, 120, 0.8);
     for (const frameSize of [32, 64, 128, 256, 512, 1024]) {
-      assertPathsAgree(samples, 11025, 4, frameSize);
+      assertPathsAgree(samples, 11025, 4, { frameSize, expectAnalysis: true });
     }
-  });
-
-  test("quiet tracks keep the raw-sample level on both paths", () => {
-    const samples = kickTrack(11025, 20, 120, 0.0003);
-    const kernel = getEnvelopeKernel();
-    expect(kernel).not.toBeNull();
-    const wasm = computeOnsetEnvelopeWith(samples, 11025, { kernel, duration: 20 });
-    const fallback = computeOnsetEnvelopeWith(samples, 11025, { kernel: null, duration: 20 });
-    assertArrayClose(wasm.level, fallback.level, LEVEL_ATOL, LEVEL_RTOL);
-    assertArrayClose(wasm.values, fallback.values, FLUX_ATOL, FLUX_RTOL);
-    const wasmAnalysis = analyzeEnvelope(wasm, 20);
-    const fallbackAnalysis = analyzeEnvelope(fallback, 20);
-    expect(wasmAnalysis).not.toBeNull();
-    expect(fallbackAnalysis).not.toBeNull();
-    expect(wasmAnalysis!.segments).toEqual(fallbackAnalysis!.segments);
-    expect(wasmAnalysis!.beatTimes.length).toBe(fallbackAnalysis!.beatTimes.length);
   });
 
   test("kernel flux matches a naive DFT on seeded random frames", () => {

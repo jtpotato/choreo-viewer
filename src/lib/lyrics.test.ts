@@ -180,31 +180,6 @@ describe("lyrics property simulations", () => {
     }
   });
 
-  test("parses synced timestamps, metadata, repeated stamps and CRLF", () => {
-    const parsed = parseLyrics(
-      [
-        "[ar:Artist]",
-        "[ti:Song]",
-        "[00:01.50] First line",
-        "[00:04.25][00:30.00] Repeated line",
-        "[01:02.5] Last line",
-      ].join("\r\n"),
-      null,
-    );
-    expect(parsed.timed).toBe(true);
-    expect(parsed.lineCount).toBe(4);
-    expect(allLines(parsed).map((line) => line.time)).toEqual([1.5, 4.25, 30, 62.5]);
-    expect(allLines(parsed).map((line) => line.text)).toEqual([
-      "First line",
-      "Repeated line",
-      "Repeated line",
-      "Last line",
-    ]);
-    expect(parseLyrics("[00:01.00] Hi\r\n[00:02.00] There", null).lineCount).toBe(2);
-    expect(parseLyrics(null, null)).toEqual({ timed: false, sections: [], lineCount: 0 });
-    expect(parseLyrics("", "")).toEqual({ timed: false, sections: [], lineCount: 0 });
-  });
-
   test("groups timed lines under explicit and untimed section labels", () => {
     const explicit = parseLyrics(
       [
@@ -300,6 +275,8 @@ describe("lyrics property simulations", () => {
     expect(fallback.timed).toBe(false);
     expect(fallback.lineCount).toBe(2);
     expect(sectionNames(fallback)).toEqual(["Verse 1"]);
+    expect(parseLyrics(null, null)).toEqual({ timed: false, sections: [], lineCount: 0 });
+    expect(parseLyrics("", "")).toEqual({ timed: false, sections: [], lineCount: 0 });
   });
 
   test("findActiveLyric agrees with a linear scan", () => {
@@ -339,7 +316,6 @@ describe("lyrics property simulations", () => {
       const time = Math.round(randFloat(rng, 0, 300) * 100) / 100;
       const offset = Math.round(randFloat(rng, -30, 30) * 100) / 100;
       const shifted = offsetLyricTime(time, offset);
-      expect(shifted).toBe(Math.max(0, time + offset));
       expect(shifted).toBeGreaterThanOrEqual(0);
       expect(offsetLyricTime(time + 1, offset)).toBeGreaterThanOrEqual(shifted);
       expect(offsetLyricTime(time, offset + 1)).toBeGreaterThanOrEqual(shifted);

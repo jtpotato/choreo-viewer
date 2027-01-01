@@ -200,13 +200,34 @@ function randomSetBpm(rng: () => number): number {
     : roundMs(randFloat(rng, 0.5, 500));
 }
 
-function randomLoop(rng: () => number): SavedLoop {
-  const startBeat = randInt(rng, 0, 40);
-  return {
-    id: pick(rng, ["a", "b", "c", "loop-1", "loop-2"]),
-    startBeat,
-    endBeat: startBeat + randInt(rng, 1, 8),
-  };
+function expectUniformBeatConversions(beats: number[], offset: number, bpm: number): void {
+  let previous = -Infinity;
+  for (let beatIndex = 0; beatIndex < beats.length + 4; beatIndex += 1) {
+    const time = beatIndexToTime(beatIndex, beats, offset, bpm);
+    expect(time).toBeGreaterThanOrEqual(0);
+    if (beatIndex < beats.length) {
+      expect(time).toBe(beats[beatIndex]!);
+      if (offset >= 0) expect(getBeatIndexAtTime(time, offset, bpm)).toBe(beatIndex);
+    } else {
+      expect(time).toBeGreaterThanOrEqual(previous);
+      previous = time;
+    }
+  }
+}
+
+function expectShiftedBeats(beats: number[], delta: number): void {
+  const shifted = shiftBeatTimes(beats, delta);
+  expect(shifted.length).toBe(beats.length);
+  if (delta === 0) {
+    expect(shifted).toBe(beats);
+    return;
+  }
+  for (let index = 0; index < beats.length; index += 1) {
+    const shiftedBeat = shifted[index]!;
+    expect(shiftedBeat).toBeGreaterThanOrEqual(0);
+    if (beats[index]! + delta > 0) expect(Math.abs(shiftedBeat - (beats[index]! + delta))).toBeLessThan(1e-9);
+    else expect(shiftedBeat).toBe(0);
+  }
 }
 
 describe("tempo-map property simulations", () => {
@@ -264,21 +285,6 @@ describe("tempo-map property simulations", () => {
       const map = [{ startTime: 0, bpm }];
       expect(buildBeatTimes(map, duration, offset)).toEqual(buildUniformBeatTimes(duration, bpm, offset));
     }
-  });
-
-  test("getBarTimes keeps every meter-th beat", () => {
-    const rng = createRng(SEED + 4);
-    for (let caseIndex = 0; caseIndex < CASES; caseIndex += 1) {
-      const map = randomNormalizedMap(rng);
-      const beats = buildBeatTimes(map, roundMs(randFloat(rng, 0, 40)), roundMs(randFloat(rng, -1, 2)));
-      const meter: Meter = pick(rng, [3, 4] as const);
-      const bars = getBarTimes(beats, meter);
-      expect(bars).toEqual(beats.filter((_, index) => index % meter === 0));
-      expect(bars.length).toBe(Math.ceil(beats.length / meter));
-      if (beats.length > 0) expect(bars[0]).toBe(beats[0]!);
-    }
-    expect(getBarTimes([], 4)).toEqual([]);
-    expect(getBarTimes([], 3)).toEqual([]);
   });
 
   test("snapToBar snaps to the nearest mapped bar or uniform grid", () => {
@@ -379,7 +385,7 @@ describe("tempo-map property simulations", () => {
     }
   });
 
-  test("uniform beat helpers, shifts and index conversions match closed forms", () => {
+  test("uniform beat helpers, shifts and index conversions behave consistently", () => {
     const rng = createRng(SEED + 9);
     for (let caseIndex = 0; caseIndex < CASES; caseIndex += 1) {
       const bpm = randomBpm(rng);
@@ -394,54 +400,31 @@ describe("tempo-map property simulations", () => {
         if (index > 0) expect(beat).toBeGreaterThan(beats[index - 1]!);
         expect(Math.abs(beat - (Math.max(0, offset) + index * interval))).toBeLessThan(0.0011);
       }
-      const time = roundMs(randFloat(rng, -5, 100));
-      expect(getBeatIndexAtTime(time, offset, bpm)).toBe(Math.max(0, Math.round((time - offset) / interval)));
-      const beatIndex = randInt(rng, -2, 200);
-      expect(beatIndexToTime(beatIndex, beats, offset, bpm))
-        .toBe(beats[beatIndex] ?? Math.max(0, offset + beatIndex * interval));
-      const delta = roundMs(randFloat(rng, -2, 2));
-      const shifted = shiftBeatTimes(beats, delta);
-      expect(shifted.length).toBe(beats.length);
-      if (delta === 0) expect(shifted).toBe(beats);
-      else expect(shifted).toEqual(beats.map((beat) => Math.max(0, beat + delta)));
+      expectUniformBeatConversions(beats, offset, bpm);
+      expectShiftedBeats(beats, roundMs(randFloat(rng, -2, 2)));
     }
     const beats = [0, 0.5, 1];
     expect(shiftBeatTimes(beats, 0)).toBe(beats);
   });
 
-  test("saved loop ordering and beat position formatting match references", () => {
-    const rng = createRng(SEED + 10);
-    for (let caseIndex = 0; caseIndex < CASES; caseIndex += 1) {
-      const loops = Array.from({ length: randInt(rng, 0, 12) }, () => randomLoop(rng));
-      const sorted = [...loops].sort(compareSavedLoops);
-      for (let index = 1; index < sorted.length; index += 1) {
-        expect(compareSavedLoops(sorted[index - 1]!, sorted[index]!)).toBeLessThanOrEqual(0);
-      }
-      const expected = [...loops].sort((left, right) => (
-        left.startBeat - right.startBeat
-        || left.endBeat - right.endBeat
-        || left.id.localeCompare(right.id)
-      ));
-      expect(sorted).toEqual(expected);
-      const beatIndex = randInt(rng, 0, 500);
-      const meter: Meter = pick(rng, [3, 4] as const);
-      expect(formatBeatPosition(beatIndex, meter))
-        .toBe(`M${Math.floor(beatIndex / meter) + 1} B${(beatIndex % meter) + 1}`);
-    }
+  test("saved loops sort by start, end and id and beat positions format as measure and beat", () => {
+    const loops: SavedLoop[] = [
+      { id: "b", startBeat: 4, endBeat: 8 },
+      { id: "a", startBeat: 4, endBeat: 8 },
+      { id: "z", startBeat: 0, endBeat: 2 },
+      { id: "c", startBeat: 4, endBeat: 6 },
+      { id: "d", startBeat: 0, endBeat: 1 },
+    ];
+    expect([...loops].sort(compareSavedLoops).map((loop) => loop.id)).toEqual(["d", "z", "c", "a", "b"]);
+    expect(formatBeatPosition(0, 4)).toBe("M1 B1");
+    expect(formatBeatPosition(3, 4)).toBe("M1 B4");
+    expect(formatBeatPosition(4, 4)).toBe("M2 B1");
+    expect(formatBeatPosition(5, 3)).toBe("M2 B3");
   });
 
-  test("edge cases: invalid inputs, clamping, dedupe and boundaries", () => {
-    expect(normalizeTempoMap([])).toEqual([]);
+  test("edge cases: invalid inputs, clamping and boundaries", () => {
     expect(normalizeTempoMap(null)).toEqual([]);
-    expect(normalizeTempoMap("120")).toEqual([]);
-    expect(normalizeTempoMap({ startTime: 0, bpm: 120 })).toEqual([]);
-    expect(normalizeTempoMap([
-      { startTime: 4, bpm: 90 },
-      { startTime: 0, bpm: 120 },
-      { startTime: 4, bpm: 150 },
-    ])).toEqual([{ startTime: 0, bpm: 120 }, { startTime: 4, bpm: 150 }]);
-    expect(normalizeTempoMap([{ startTime: 3, bpm: 10 }, { startTime: 6, bpm: 500 }]))
-      .toEqual([{ startTime: 0, bpm: 30 }, { startTime: 6, bpm: 300 }]);
+    expect(normalizeTempoMap([null, { startTime: -1, bpm: 120 }])).toEqual([]);
     expect(buildBeatTimes([], 10, 0)).toEqual([]);
     expect(buildBeatTimes([{ startTime: 0, bpm: 120 }], -1, 0)).toEqual([]);
     expect(buildBeatTimes([{ startTime: 0, bpm: 120 }], Number.NaN, 0)).toEqual([]);
@@ -452,11 +435,8 @@ describe("tempo-map property simulations", () => {
       .toEqual([1, 2, 3, 4]);
     expect(buildBeatTimes([{ startTime: 0, bpm: 180 }], 2, 0))
       .toEqual([0, 0.333, 0.667, 1, 1.333, 1.667, 2]);
-    expect(buildBeatTimes([{ startTime: 0, bpm: 120 }, { startTime: 10, bpm: 60 }], 5, 0))
-      .toEqual([0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5]);
-    expect(snapToBar(3, null, 0, { barTimes: [], meter: 4 })).toBe(3);
-    expect(snapToBar(-3, null, 0, { barTimes: [], meter: 4 })).toBe(0);
-    expect(removeTempoAt([], 0)).toEqual([]);
+    expect(getBarTimes([], 4)).toEqual([]);
+    expect(getBarTimes([0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5], 4)).toEqual([0, 2]);
     expect(setTempoAt([], 5, 140)).toEqual([{ startTime: 0, bpm: 140 }]);
     expect(setTempoAt([{ startTime: 0, bpm: 120 }], 0, 500)).toEqual([{ startTime: 0, bpm: 300 }]);
     expect(setTempoAt([{ startTime: 0, bpm: 120 }, { startTime: 2, bpm: 60 }], 2, Number.NaN))

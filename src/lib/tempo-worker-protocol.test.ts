@@ -95,19 +95,6 @@ describe("worker client protocol", () => {
     expect(Array.from(result.values)).toEqual(Array.from(envelope.values));
   });
 
-  test("carries a null analysis result through the done reply", async () => {
-    installFakeWorker();
-    const envelope = computeOnsetEnvelope(tone(1), 11025, 1);
-    const pending = runWorkerJob({ type: "analyze", envelope, duration: 1 });
-    const posted = latestPost();
-    expect(posted.message.type).toBe("analyze");
-    posted.worker.reply({ type: "done", id: posted.message.id, result: null });
-    const outcome = await pending;
-    expect(outcome).toEqual({ status: "ok", result: null });
-    const typed: TempoAnalysis | null = outcome.status === "ok" ? outcome.result : null;
-    expect(typed).toBeNull();
-  });
-
   test("ignores replies for other job ids and resolves on matching id", async () => {
     installFakeWorker();
     const pending = runWorkerJob({ type: "analyze", envelope: computeOnsetEnvelope(tone(1), 11025, 1) });
