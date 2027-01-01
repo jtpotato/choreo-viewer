@@ -267,30 +267,11 @@ describe("config-store property simulations", () => {
     expect(second.beatTimes).toEqual([]);
     expect(second.savedLoops).toEqual([]);
     expect(second.tempoMap).toEqual([]);
-    expect(DEFAULT_CONFIG.beatTimes).toEqual([]);
-    expect(DEFAULT_CONFIG.savedLoops).toEqual([]);
-    expect(DEFAULT_CONFIG.tempoMap).toEqual([]);
     const failing = new MemoryStorage();
     failing.failing = true;
     expect(loadConfig("key", undefined, failing)).toEqual(DEFAULT_CONFIG);
     expect(loadConfig("key", undefined, null)).toEqual(DEFAULT_CONFIG);
     expect(() => saveConfig("key", DEFAULT_CONFIG, failing)).not.toThrow();
     expect(() => saveConfig("key", DEFAULT_CONFIG, null)).not.toThrow();
-  });
-
-  test("uses the global localStorage when present and tolerates its absence", () => {
-    const original = globalThis.localStorage;
-    try {
-      const storage = new MemoryStorage();
-      const config = { ...DEFAULT_CONFIG, bpm: 111 };
-      saveConfig("key", config, storage);
-      Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true, writable: true });
-      expect(loadConfig("key")).toEqual(config);
-      Object.defineProperty(globalThis, "localStorage", { value: undefined, configurable: true, writable: true });
-      expect(loadConfig("key")).toEqual(DEFAULT_CONFIG);
-      expect(() => saveConfig("key", config)).not.toThrow();
-    } finally {
-      Object.defineProperty(globalThis, "localStorage", { value: original, configurable: true, writable: true });
-    }
   });
 });

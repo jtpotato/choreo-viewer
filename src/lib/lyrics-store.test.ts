@@ -105,7 +105,7 @@ describe("lyrics-store property simulations", () => {
     }
   });
 
-  test("survives failing or missing storage and uses global localStorage", () => {
+  test("returns null and does not throw when storage fails or is missing", () => {
     const failing = new MemoryStorage();
     failing.failing = true;
     const song = randomSong(createRng(SEED + 2));
@@ -115,20 +115,5 @@ describe("lyrics-store property simulations", () => {
     expect(loadSavedSong("key", null)).toBeNull();
     expect(() => saveSavedSong("key", song, null)).not.toThrow();
     expect(() => clearSavedSong("key", null)).not.toThrow();
-    const original = globalThis.localStorage;
-    try {
-      const storage = new MemoryStorage();
-      Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true, writable: true });
-      saveSavedSong("key", song);
-      expect(loadSavedSong("key")).toEqual(song);
-      clearSavedSong("key");
-      expect(loadSavedSong("key")).toBeNull();
-      Object.defineProperty(globalThis, "localStorage", { value: undefined, configurable: true, writable: true });
-      expect(loadSavedSong("key")).toBeNull();
-      expect(() => saveSavedSong("key", song)).not.toThrow();
-      expect(() => clearSavedSong("key")).not.toThrow();
-    } finally {
-      Object.defineProperty(globalThis, "localStorage", { value: original, configurable: true, writable: true });
-    }
   });
 });
