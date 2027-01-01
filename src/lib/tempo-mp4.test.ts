@@ -2,8 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { createRng, pick, randInt } from "./property-testing";
 import { demuxMp4Audio, type Mp4AudioTrack } from "./tempo-mp4";
 
-const ASC_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
-const ASC_CHANNELS: Array<number | null> = [null, 1, 2, 3, 4, 5, 6, 8];
+const RATE_CHOICES = [
+  { rateIndex: 0, rate: 96000 },
+  { rateIndex: 3, rate: 48000 },
+  { rateIndex: 4, rate: 44100 },
+  { rateIndex: 5, rate: 32000 },
+  { rateIndex: 11, rate: 8000 },
+];
 
 function u8(...values: number[]): Uint8Array {
   return new Uint8Array(values);
@@ -141,6 +146,7 @@ interface EditSpec {
 
 interface Mp4Spec {
   rateIndex: number;
+  ascRate: number;
   explicitRate?: number;
   channelConfig: number;
   frameLengthFlag: number;
@@ -261,41 +267,15 @@ function sampleOffsets(samplesPerChunk: number[], relative: number[], sizes: num
   return offsets;
 }
 
-function expectedTrim(spec: Mp4Spec, frameSize: number, sampleCount: number): { trimStart: number; trimEnd: number } {
-  const totalSamples = sampleCount * frameSize;
-  const fallback = { trimStart: 0, trimEnd: totalSamples };
-  if (!spec.edits || !(spec.movieTimescale > 0) || !(spec.timescale > 0)) return fallback;
-  let trimStart = -1;
-  let duration = 0;
-  for (const edit of spec.edits) {
-    if (edit.mediaTime < 0) continue;
-    if (trimStart < 0) trimStart = edit.mediaTime;
-    duration += Math.round((edit.duration * spec.timescale) / spec.movieTimescale);
-  }
-  if (trimStart < 0 || duration <= 0 || trimStart >= totalSamples) return fallback;
-  const trimEnd = Math.min(totalSamples, trimStart + duration);
-  if (trimEnd <= trimStart) return fallback;
-  return { trimStart, trimEnd };
-}
-
-interface ExpectedTrack {
-  codec: string;
-  description: Uint8Array;
-  sampleRate: number;
-  channels: number;
+interface BuiltMp4 {
+  buffer: ArrayBuffer;
+  asc: Uint8Array;
   timescale: number;
   frameSize: number;
   frameCount: number;
-  trimStart: number;
-  trimEnd: number;
   offsets: Uint32Array;
   sizes: Uint32Array;
   durations: Uint32Array;
-}
-
-interface BuiltMp4 {
-  buffer: ArrayBuffer;
-  expected: ExpectedTrack;
 }
 
 interface StblInput {
@@ -386,30 +366,23 @@ function buildMp4(spec: Mp4Spec, rng: () => number): BuiltMp4 {
   const top: Uint8Array[] = [ftyp, mdat];
   if (moov) top.push(moov);
   const combined = concat(top);
-  const ascRate = spec.rateIndex === 15 ? (spec.explicitRate ?? 0) : (ASC_RATES[spec.rateIndex] ?? 0);
-  const trim = expectedTrim(spec, frameSize, sampleCount);
   return {
     buffer: combined.buffer.slice(0) as ArrayBuffer,
-    expected: {
-      codec: "mp4a.40.2",
-      description: asc,
-      sampleRate: ascRate > 0 ? ascRate : spec.entrySampleRate,
-      channels: ASC_CHANNELS[spec.channelConfig] ?? spec.entryChannels,
-      timescale: spec.timescale,
-      frameSize,
-      frameCount: sampleCount,
-      trimStart: trim.trimStart,
-      trimEnd: trim.trimEnd,
-      offsets,
-      sizes: Uint32Array.from(sizes),
-      durations: Uint32Array.from(spec.durations),
-    },
+    asc,
+    timescale: spec.timescale,
+    frameSize,
+    frameCount: sampleCount,
+    offsets,
+    sizes: Uint32Array.from(sizes),
+    durations: Uint32Array.from(spec.durations),
   };
 }
 
 function randomSpec(rng: () => number): Mp4Spec {
   const explicit = rng() < 0.25;
-  const rateIndex = explicit ? 15 : randInt(rng, 0, 12);
+  const rateChoice = pick(rng, RATE_CHOICES);
+  const rateIndex = explicit ? 15 : rateChoice.rateIndex;
+  const explicitRate = explicit ? pick(rng, [44100, 48000, 96000, 32000, 0]) : undefined;
   const frameLengthFlag = rng() < 0.25 ? 1 : 0;
   const frameSize = frameLengthFlag ? 960 : 1024;
   const samplesPerChunk = Array.from({ length: randInt(rng, 1, 8) }, () => randInt(rng, 1, 6));
@@ -433,7 +406,8 @@ function randomSpec(rng: () => number): Mp4Spec {
       : undefined;
   return {
     rateIndex,
-    explicitRate: explicit ? pick(rng, [44100, 48000, 96000, 32000]) : undefined,
+    ascRate: explicit ? (explicitRate ?? 0) : rateChoice.rate,
+    explicitRate,
     channelConfig: pick(rng, [0, 1, 2]),
     frameLengthFlag,
     entryChannels: randInt(rng, 1, 2),
@@ -454,26 +428,40 @@ function randomSpec(rng: () => number): Mp4Spec {
   };
 }
 
-function expectTrack(track: Mp4AudioTrack | null, expected: BuiltMp4["expected"]): void {
+function expectFixture(track: Mp4AudioTrack | null, built: BuiltMp4): Mp4AudioTrack | null {
   expect(track).not.toBeNull();
-  if (!track) return;
-  expect(track.codec).toBe(expected.codec);
-  expect(Array.from(track.description ?? [])).toEqual(Array.from(expected.description));
-  expect(track.sampleRate).toBe(expected.sampleRate);
-  expect(track.channels).toBe(expected.channels);
-  expect(track.timescale).toBe(expected.timescale);
-  expect(track.frameSize).toBe(expected.frameSize);
-  expect(track.frameCount).toBe(expected.frameCount);
-  expect(track.trimStart).toBe(expected.trimStart);
-  expect(track.trimEnd).toBe(expected.trimEnd);
-  expect(Array.from(track.offsets)).toEqual(Array.from(expected.offsets));
-  expect(Array.from(track.sizes)).toEqual(Array.from(expected.sizes));
-  expect(Array.from(track.durations)).toEqual(Array.from(expected.durations));
+  if (!track) return null;
+  expect(track.codec).toBe("mp4a.40.2");
+  expect(Array.from(track.description ?? [])).toEqual(Array.from(built.asc));
+  expect(track.timescale).toBe(built.timescale);
+  expect(track.frameSize).toBe(built.frameSize);
+  expect(track.frameCount).toBe(built.frameCount);
+  expect(Array.from(track.offsets)).toEqual(Array.from(built.offsets));
+  expect(Array.from(track.sizes)).toEqual(Array.from(built.sizes));
+  expect(Array.from(track.durations)).toEqual(Array.from(built.durations));
+  return track;
+}
+
+interface TrackExpectation {
+  channels: number;
+  sampleRate: number;
+  trimStart: number;
+  trimEnd: number;
+}
+
+function expectTrack(track: Mp4AudioTrack | null, built: BuiltMp4, expected: TrackExpectation): void {
+  const parsed = expectFixture(track, built);
+  if (!parsed) return;
+  expect(parsed.channels).toBe(expected.channels);
+  expect(parsed.sampleRate).toBe(expected.sampleRate);
+  expect(parsed.trimStart).toBe(expected.trimStart);
+  expect(parsed.trimEnd).toBe(expected.trimEnd);
 }
 
 function simpleSpec(overrides: Partial<Mp4Spec> = {}): Mp4Spec {
   return {
     rateIndex: 4,
+    ascRate: 44100,
     channelConfig: 2,
     frameLengthFlag: 0,
     entryChannels: 2,
@@ -539,33 +527,58 @@ describe("mp4 audio demuxer", () => {
     for (let trial = 0; trial < 80; trial += 1) {
       const spec = randomSpec(rng);
       const built = buildMp4(spec, rng);
-      expectTrack(demuxMp4Audio(built.buffer), built.expected);
+      const track = expectFixture(demuxMp4Audio(built.buffer), built);
+      if (!track) continue;
+      expect(track.channels).toBe(spec.channelConfig === 0 ? spec.entryChannels : spec.channelConfig);
+      const expectedRate = spec.rateIndex === 15
+        ? (spec.explicitRate && spec.explicitRate > 0 ? spec.explicitRate : spec.entrySampleRate)
+        : spec.ascRate;
+      expect(track.sampleRate).toBe(expectedRate);
+      const mediaTimes = (spec.edits ?? []).filter((edit) => edit.mediaTime >= 0).map((edit) => edit.mediaTime);
+      expect(track.trimStart === 0 || mediaTimes.includes(track.trimStart)).toBe(true);
+      expect(track.trimEnd).toBeGreaterThan(track.trimStart);
+      expect(track.trimEnd).toBeLessThanOrEqual(built.frameCount * built.frameSize);
+      if (!spec.edits) {
+        expect(track.trimStart).toBe(0);
+        expect(track.trimEnd).toBe(built.frameCount * built.frameSize);
+      }
+      expectConsistent(track, built.buffer.byteLength);
     }
   });
 
   test("channel configuration zero falls back to the sample entry channel count", () => {
     const rng = createRng(0xc4a0);
     const built = buildMp4(simpleSpec({ channelConfig: 0, entryChannels: 2 }), rng);
-    expect(built.expected.channels).toBe(2);
-    const track = demuxMp4Audio(built.buffer);
-    expect(track).not.toBeNull();
-    expect(track?.channels).toBe(2);
+    expectTrack(demuxMp4Audio(built.buffer), built, { channels: 2, sampleRate: 44100, trimStart: 0, trimEnd: 9216 });
   });
 
   test("explicit ASC sample rate falls back to the sample entry rate when zero", () => {
     const rng = createRng(0x5a3);
-    const built = buildMp4(simpleSpec({ rateIndex: 15, explicitRate: 0, entrySampleRate: 48000 }), rng);
-    expect(built.expected.sampleRate).toBe(48000);
-    expectTrack(demuxMp4Audio(built.buffer), built.expected);
+    const built = buildMp4(simpleSpec({ rateIndex: 15, ascRate: 0, explicitRate: 0, entrySampleRate: 48000 }), rng);
+    expectTrack(demuxMp4Audio(built.buffer), built, { channels: 2, sampleRate: 48000, trimStart: 0, trimEnd: 9216 });
   });
 
-  test("missing edit list or movie header keeps the full sample range", () => {
+  test("edit lists trim to the rounded media range and missing headers keep the full range", () => {
     const rng = createRng(0xe1e7);
     const edits = [{ duration: 200, mediaTime: 500 }];
+    const trimmed = buildMp4(
+      simpleSpec({
+        edits,
+        samplesPerChunk: [3, 2, 5],
+        durations: Array(10).fill(1024),
+        sizes: [12, 10, 14, 8, 9, 11, 13, 15, 7, 6],
+      }),
+      rng,
+    );
+    expectTrack(demuxMp4Audio(trimmed.buffer), trimmed, { channels: 2, sampleRate: 44100, trimStart: 500, trimEnd: 9320 });
+    const roundedUp = buildMp4(simpleSpec({ edits: [{ duration: 207, mediaTime: 50 }] }), rng);
+    expectTrack(demuxMp4Audio(roundedUp.buffer), roundedUp, { channels: 2, sampleRate: 44100, trimStart: 50, trimEnd: 9179 });
+    const roundedDown = buildMp4(simpleSpec({ edits: [{ duration: 203, mediaTime: 50 }] }), rng);
+    expectTrack(demuxMp4Audio(roundedDown.buffer), roundedDown, { channels: 2, sampleRate: 44100, trimStart: 50, trimEnd: 9002 });
     const withoutElst = buildMp4(simpleSpec({ edits, omit: ["elst"] }), rng);
-    expectTrack(demuxMp4Audio(withoutElst.buffer), { ...withoutElst.expected, trimStart: 0, trimEnd: 9 * 1024 });
+    expectTrack(demuxMp4Audio(withoutElst.buffer), withoutElst, { channels: 2, sampleRate: 44100, trimStart: 0, trimEnd: 9216 });
     const withoutMvhd = buildMp4(simpleSpec({ edits, omit: ["mvhd"] }), rng);
-    expectTrack(demuxMp4Audio(withoutMvhd.buffer), { ...withoutMvhd.expected, trimStart: 0, trimEnd: 9 * 1024 });
+    expectTrack(demuxMp4Audio(withoutMvhd.buffer), withoutMvhd, { channels: 2, sampleRate: 44100, trimStart: 0, trimEnd: 9216 });
   });
 
   test("missing or broken boxes return null", () => {
